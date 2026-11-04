@@ -37,54 +37,6 @@ NSWindow *nativeWindow(QMainWindow *window)
 
 } // namespace
 
-@interface NoxShellHoverMenuButton : NSButton
-@property(nonatomic, strong) NSPopover *hoverPopover;
-@property(nonatomic, strong) NSTimer *hoverTimer;
-@end
-
-@implementation NoxShellHoverMenuButton
-- (void)updateTrackingAreas
-{
-    [super updateTrackingAreas];
-    for (NSTrackingArea *area in [self.trackingAreas copy]) [self removeTrackingArea:area];
-    const auto options = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect;
-    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:options owner:self userInfo:nil]];
-}
-
-- (void)mouseEntered:(NSEvent *)event
-{
-    [super mouseEntered:event];
-    [self.hoverTimer invalidate];
-    __weak NoxShellHoverMenuButton *weakSelf = self;
-    self.hoverTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:NO block:^(NSTimer *) {
-        NoxShellHoverMenuButton *button = weakSelf;
-        if (button.window.isKeyWindow && !button.hoverPopover.shown) {
-            [button.hoverPopover showRelativeToRect:button.bounds ofView:button preferredEdge:NSRectEdgeMinY];
-        }
-    }];
-}
-
-- (void)mouseExited:(NSEvent *)event
-{
-    [super mouseExited:event];
-    [self.hoverTimer invalidate];
-    __weak NoxShellHoverMenuButton *weakSelf = self;
-    self.hoverTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:NO block:^(NSTimer *) {
-        NoxShellHoverMenuButton *button = weakSelf;
-        NSView *content = button.hoverPopover.contentViewController.view;
-        NSPoint point = [content convertPoint:[content.window convertPointFromScreen:NSEvent.mouseLocation] fromView:nil];
-        if (!NSPointInRect(point, content.bounds)) [button.hoverPopover close];
-    }];
-}
-
-- (void)mouseDown:(NSEvent *)event
-{
-    [self.hoverTimer invalidate];
-    [self.hoverPopover close];
-    [super mouseDown:event];
-}
-@end
-
 @interface NoxShellSessionTabButton : NSButton
 @property(nonatomic) NSInteger selectionMode;
 @end
@@ -102,16 +54,17 @@ NSWindow *nativeWindow(QMainWindow *window)
 @interface NoxShellTitleBarControlsBridge : NSObject <NSMenuDelegate> {
 @public
     std::function<void()> addConnectionHandler;
-    std::function<void()> credentialManagerHandler;
     std::function<void()> serverManagerHandler;
+    std::function<void()> localTerminalHandler;
     std::function<void()> monitorHandler;
     std::function<void()> settingsHandler;
     std::function<void(int)> themeHandler;
     QPointer<QTabBar> sessionTabs;
 }
-@property(nonatomic, strong) NoxShellHoverMenuButton *addButton;
+@property(nonatomic, strong) NSButton *addButton;
 @property(nonatomic, strong) NSPopover *addPopover;
 @property(nonatomic, strong) NSButton *monitorButton;
+@property(nonatomic, strong) NSButton *managementButton;
 @property(nonatomic, strong) NSScrollView *tabsScroll;
 @property(nonatomic, strong) NSView *tabsDocument;
 @property(nonatomic, weak) NSWindow *window;
@@ -123,8 +76,9 @@ NSWindow *nativeWindow(QMainWindow *window)
 @property(nonatomic, strong) NSTitlebarAccessoryViewController *rightController;
 - (void)toggleMonitor:(id)sender;
 - (void)addConnection:(id)sender;
-- (void)openCredentialManager:(id)sender;
+- (void)openSavedConnection:(id)sender;
 - (void)openServerManager:(id)sender;
+- (void)openLocalTerminal:(id)sender;
 - (void)openSettings:(id)sender;
 - (void)showThemeMenu:(id)sender;
 - (void)selectTheme:(id)sender;
@@ -189,11 +143,11 @@ NSWindow *nativeWindow(QMainWindow *window)
 - (void)resizeSessionTabs
 {
     if (!self.tabsScroll || !sessionTabs) return;
-    const CGFloat width = std::max<CGFloat>(140, std::min<CGFloat>(self.window.frame.size.width - 250,
+    const CGFloat width = std::max<CGFloat>(30, std::min<CGFloat>(self.window.frame.size.width - 264,
         sessionTabs->count() * 148 + 30));
-    self.tabsScroll.frame = NSMakeRect(60, 0, width, 28);
-    self.leftController.view.frame = NSMakeRect(0, 0, 60 + width, 28);
-    self.window.titleVisibility = sessionTabs->count() > 0 ? NSWindowTitleHidden : NSWindowTitleVisible;
+    self.tabsScroll.frame = NSMakeRect(32, 0, width, 28);
+    self.leftController.view.frame = NSMakeRect(0, 0, 32 + width, 28);
+    self.window.titleVisibility = NSWindowTitleHidden;
 }
 
 - (void)rebuildSessionTabs
@@ -201,16 +155,17 @@ NSWindow *nativeWindow(QMainWindow *window)
     if (!sessionTabs || !self.tabsDocument) return;
     for (NSView *view in [self.tabsDocument.subviews copy]) [view removeFromSuperview];
     const int count = sessionTabs->count();
-    self.tabsScroll.hidden = count == 0;
-    if (count == 0) {
-        self.leftController.view.frame = NSMakeRect(0, 0, 60, 28);
-        self.window.titleVisibility = NSWindowTitleVisible;
-        return;
-    }
+    self.tabsScroll.hidden = NO;
+    const bool managementActive = sessionTabs->property("managementActive").toBool();
+    self.managementButton.wantsLayer = YES;
+    self.managementButton.layer.cornerRadius = 4;
+    self.managementButton.layer.backgroundColor = (managementActive
+        ? [NSColor.controlAccentColor colorWithAlphaComponent:0.16] : NSColor.clearColor).CGColor;
+    self.managementButton.contentTintColor = managementActive ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
     for (int index = 0; index < count; ++index) {
-        const bool selected = index == sessionTabs->currentIndex();
+        const bool selected = !managementActive && index == sessionTabs->currentIndex();
         const auto mergedSelection = sessionTabs->property("multiSelectedTabs").toList();
-        const bool multiSelected = mergedSelection.size() > 1 && mergedSelection.contains(index);
+        const bool multiSelected = !managementActive && mergedSelection.size() > 1 && mergedSelection.contains(index);
         auto *tab = [[NSView alloc] initWithFrame:NSMakeRect(index * 148, 0, 146, 28)];
         tab.wantsLayer = YES;
         tab.layer.cornerRadius = 4;
@@ -263,30 +218,26 @@ NSWindow *nativeWindow(QMainWindow *window)
         }
         [self.tabsDocument addSubview:tab];
     }
-    auto *add = [NSButton buttonWithImage:symbolImage(@"plus", NSImageNameAddTemplate)
-        target:self action:@selector(openServerManager:)];
-    add.frame = NSMakeRect(count * 148, 2, 28, 24);
-    add.bordered = NO;
-    add.toolTip = @"服务器管理";
-    [self.tabsDocument addSubview:add];
+    self.addButton.frame = NSMakeRect(count * 148, 2, 28, 24);
+    [self.tabsDocument addSubview:self.addButton];
     self.tabsDocument.frame = NSMakeRect(0, 0, count * 148 + 30, 28);
     [self resizeSessionTabs];
     const int selected = sessionTabs->currentIndex();
-    if (selected >= 0) [self.tabsDocument scrollRectToVisible:NSMakeRect(selected * 148, 0, 148, 28)];
+    if (selected >= 0 && !managementActive) [self.tabsDocument scrollRectToVisible:NSMakeRect(selected * 148, 0, 148, 28)];
 }
 
 - (void)addConnection:(id)sender
 {
     (void)sender;
     [self.addPopover close];
-    if (addConnectionHandler) addConnectionHandler();
+    [self.addPopover showRelativeToRect:self.addButton.bounds ofView:self.addButton preferredEdge:NSRectEdgeMinY];
 }
 
-- (void)openCredentialManager:(id)sender
+- (void)openSavedConnection:(id)sender
 {
     (void)sender;
     [self.addPopover close];
-    if (credentialManagerHandler) credentialManagerHandler();
+    if (addConnectionHandler) addConnectionHandler();
 }
 
 - (void)openServerManager:(id)sender
@@ -300,6 +251,13 @@ NSWindow *nativeWindow(QMainWindow *window)
 {
     (void)sender;
     if (monitorHandler) monitorHandler();
+}
+
+- (void)openLocalTerminal:(id)sender
+{
+    (void)sender;
+    [self.addPopover close];
+    if (localTerminalHandler) localTerminalHandler();
 }
 
 - (void)openSettings:(id)sender
@@ -334,8 +292,8 @@ void applyMacApplicationAppearance(int themeMode)
 
 bool installMacTitleBarControls(QMainWindow *window,
     std::function<void()> addConnection,
-    std::function<void()> openCredentialManager,
     std::function<void()> openServerManager,
+    std::function<void()> openLocalTerminal,
     std::function<void()> toggleMonitor,
     std::function<void()> openTerminalSettings,
     std::function<void(int)> selectTheme,
@@ -348,8 +306,8 @@ bool installMacTitleBarControls(QMainWindow *window,
     auto *bridge = [[NoxShellTitleBarControlsBridge alloc] init];
     bridge.window = native;
     bridge->addConnectionHandler = std::move(addConnection);
-    bridge->credentialManagerHandler = std::move(openCredentialManager);
     bridge->serverManagerHandler = std::move(openServerManager);
+    bridge->localTerminalHandler = std::move(openLocalTerminal);
     bridge->monitorHandler = std::move(toggleMonitor);
     bridge->settingsHandler = std::move(openTerminalSettings);
     bridge->themeHandler = std::move(selectTheme);
@@ -367,26 +325,12 @@ bool installMacTitleBarControls(QMainWindow *window,
         [button.heightAnchor constraintEqualToConstant:24.0].active = YES;
         return button;
     };
-    auto makeHoverMenuButton = [](NSImage *image, id target, SEL action) {
-        auto *button = [[NoxShellHoverMenuButton alloc] initWithFrame:NSMakeRect(0, 0, 28, 24)];
-        button.image = image;
-        button.imagePosition = NSImageOnly;
-        button.bordered = NO;
-        button.bezelStyle = NSBezelStyleInline;
-        button.target = target;
-        button.action = action;
-        button.translatesAutoresizingMaskIntoConstraints = NO;
-        [button.widthAnchor constraintEqualToConstant:28.0].active = YES;
-        [button.heightAnchor constraintEqualToConstant:24.0].active = YES;
-        return button;
-    };
-
-    bridge.addButton = makeHoverMenuButton(symbolImage(@"plus", NSImageNameAddTemplate),
+    bridge.addButton = makeButton(symbolImage(@"plus", NSImageNameAddTemplate),
         bridge, @selector(addConnection:));
     bridge.addButton.accessibilityIdentifier = @"newConnectionButton";
-    bridge.addButton.toolTip = @"新建连接；停留以打开管理菜单";
+    bridge.addButton.toolTip = @"打开会话";
     bridge.addButton.accessibilityLabel = bridge.addButton.toolTip;
-    auto *menuStack = [[NSStackView alloc] initWithFrame:NSMakeRect(0, 0, 156, 76)];
+    auto *menuStack = [[NSStackView alloc] initWithFrame:NSMakeRect(0, 0, 176, 76)];
     menuStack.orientation = NSUserInterfaceLayoutOrientationVertical;
     menuStack.alignment = NSLayoutAttributeLeading;
     menuStack.spacing = 4;
@@ -394,23 +338,22 @@ bool installMacTitleBarControls(QMainWindow *window,
     const auto addMenuButton = [bridge, menuStack](NSString *title, SEL action) {
         auto *button = [NSButton buttonWithTitle:title target:bridge action:action];
         button.bordered = NO;
-        button.accessibilityIdentifier = action == @selector(openCredentialManager:)
-            ? @"credentialManagerAction" : @"serverManagerAction";
+        button.accessibilityIdentifier = action == @selector(openLocalTerminal:)
+            ? @"localTerminalAction" : @"openSavedConnectionAction";
         button.alignment = NSTextAlignmentLeft;
-        [button.widthAnchor constraintEqualToConstant:140].active = YES;
+        [button.widthAnchor constraintEqualToConstant:160].active = YES;
         [button.heightAnchor constraintEqualToConstant:28].active = YES;
         [menuStack addArrangedSubview:button];
     };
-    addMenuButton(@"凭据管理", @selector(openCredentialManager:));
-    addMenuButton(@"服务器管理", @selector(openServerManager:));
+    addMenuButton(@"本地终端", @selector(openLocalTerminal:));
+    addMenuButton(@"连接服务器…", @selector(openSavedConnection:));
     auto *menuController = [[NSViewController alloc] init];
     menuController.view = menuStack;
     bridge.addPopover = [[NSPopover alloc] init];
     bridge.addPopover.contentViewController = menuController;
-    bridge.addPopover.contentSize = NSMakeSize(156, 76);
+    bridge.addPopover.contentSize = NSMakeSize(176, 76);
     bridge.addPopover.behavior = NSPopoverBehaviorTransient;
     bridge.addPopover.animates = NO;
-    bridge.addButton.hoverPopover = bridge.addPopover;
     bridge.monitorButton = makeButton(symbolImage(@"rectangle.split.3x1", NSImageNameColumnViewTemplate),
         bridge, @selector(toggleMonitor:));
     bridge.monitorButton.accessibilityIdentifier = @"monitorToggleButton";
@@ -434,19 +377,25 @@ bool installMacTitleBarControls(QMainWindow *window,
         [bridge.themeMenu addItem:item];
     }
 
-    auto *stack = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 60, 28)];
+    auto *stack = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 62, 28)];
     bridge.addButton.translatesAutoresizingMaskIntoConstraints = YES;
-    bridge.addButton.frame = NSMakeRect(0, 2, 28, 24);
-    bridge.monitorButton.translatesAutoresizingMaskIntoConstraints = YES;
-    bridge.monitorButton.frame = NSMakeRect(30, 2, 28, 24);
-    [stack addSubview:bridge.addButton];
-    [stack addSubview:bridge.monitorButton];
-    bridge.tabsScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(60, 0, 0, 28)];
+    bridge.managementButton = [NSButton buttonWithImage:symbolImage(@"house", NSImageNameHomeTemplate)
+        target:bridge action:@selector(openServerManager:)];
+    bridge.managementButton.title = @"";
+    bridge.managementButton.frame = NSMakeRect(0, 2, 30, 24);
+    bridge.managementButton.bordered = NO;
+    bridge.managementButton.image.size = NSMakeSize(16, 16);
+    bridge.managementButton.imagePosition = NSImageOnly;
+    bridge.managementButton.accessibilityIdentifier = @"connectionManagerTab";
+    bridge.managementButton.accessibilityLabel = @"连接管理";
+    bridge.managementButton.toolTip = @"连接管理 · 服务器、凭据与访问历史";
+    [stack addSubview:bridge.managementButton];
+    bridge.tabsScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(32, 0, 30, 28)];
     bridge.tabsScroll.drawsBackground = NO;
     bridge.tabsScroll.hasHorizontalScroller = YES;
     bridge.tabsScroll.autohidesScrollers = YES;
     bridge.tabsScroll.scrollerStyle = NSScrollerStyleOverlay;
-    bridge.tabsScroll.hidden = YES;
+    bridge.tabsScroll.hidden = NO;
     bridge.tabsDocument = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 0, 28)];
     bridge.tabsScroll.documentView = bridge.tabsDocument;
     [stack addSubview:bridge.tabsScroll];
@@ -456,10 +405,11 @@ bool installMacTitleBarControls(QMainWindow *window,
     bridge.leftController = leftController;
     [native addTitlebarAccessoryViewController:leftController];
 
-    auto *rightStack = [[NSStackView alloc] initWithFrame:NSMakeRect(0, 0, 62, 28)];
+    auto *rightStack = [[NSStackView alloc] initWithFrame:NSMakeRect(0, 0, 92, 28)];
     rightStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     rightStack.alignment = NSLayoutAttributeCenterY;
     rightStack.spacing = 2.0;
+    [rightStack addArrangedSubview:bridge.monitorButton];
     [rightStack addArrangedSubview:bridge.themeButton];
     [rightStack addArrangedSubview:bridge.settingsButton];
     auto *rightController = [[NSTitlebarAccessoryViewController alloc] init];

@@ -1,6 +1,7 @@
 #include "TerminalWorkspace.h"
 #include "../core/AppSettings.h"
 #include "AgentPanel.h"
+#include "../core/LocalHost.h"
 #include <QSettings>
 #include "../core/TcpLatencyProbe.h"
 #include <QShortcut>
@@ -12,7 +13,9 @@
 #include "TerminalView.h"
 #include "FilePanel.h"
 #include "RemoteFileEditor.h"
+#include "AppTheme.h"
 #include "CredentialManagerPanel.h"
+#include "HostSidebar.h"
 
 #include <QApplication>
 #include <QFrame>
@@ -94,7 +97,7 @@ protected:
     {
         QTabBar::paintEvent(event);
         const auto selected = property("multiSelectedTabs").toList();
-        if (selected.size() < 2) return;
+        if (selected.size() < 2 || property("managementActive").toBool()) return;
         QPainter painter(this);
         painter.setPen(QPen(QColor(QStringLiteral("#1684FF")), 1.5));
         painter.setBrush(Qt::NoBrush);
@@ -277,7 +280,7 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     m_recentLogins->header()->setSectionResizeMode(1, QHeaderView::Stretch);
     m_recentLogins->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     m_recentLogins->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    m_recentEmptyLabel = new QLabel(QStringLiteral("暂无成功登录记录\n在“服务器管理”中添加或双击服务器即可连接"));
+    m_recentEmptyLabel = new QLabel(QStringLiteral("暂无成功登录记录\n在“服务器”中添加或双击服务器即可连接"));
     m_recentEmptyLabel->setObjectName(QStringLiteral("recentLoginEmpty"));
     m_recentEmptyLabel->setAlignment(Qt::AlignCenter);
     historyLayout->addWidget(recentHint);
@@ -286,15 +289,16 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     m_serverManagerPage = new QWidget;
     auto *managerLayout = new QVBoxLayout(m_serverManagerPage);
     managerLayout->setContentsMargins(0, 16, 0, 0);
-    m_homeTabs->addTab(historyPage, QStringLiteral("访问历史"));
-    m_homeTabs->addTab(m_serverManagerPage, QStringLiteral("服务器管理"));
+    m_homeTabs->addTab(m_serverManagerPage, QStringLiteral("服务器"));
     auto *credentialsPage = new CredentialManagerPanel(repository, credentialStore, m_homeTabs);
-    m_homeTabs->addTab(credentialsPage, QStringLiteral("密码管理"));
+    m_homeTabs->addTab(credentialsPage, QStringLiteral("凭据"));
+    m_homeTabs->addTab(historyPage, QStringLiteral("访问历史"));
     connect(credentialsPage, &CredentialManagerPanel::credentialsChanged, this, &TerminalWorkspace::savedCredentialsChanged);
     emptyLayout->addWidget(m_homeTabs);
     connect(m_homeTabs, &QTabWidget::currentChanged, this, [this, credentialsPage](int index) {
-        if (index == 0) refreshRecentLogins();
-        if (index == 2) credentialsPage->refresh();
+        if (index == 2) refreshRecentLogins();
+        if (index == 1) credentialsPage->refresh();
+        if (auto *actions = m_homeTabs->cornerWidget()) actions->setVisible(index == 0);
     });
 
     m_sessionsPage = new QWidget;
@@ -311,6 +315,7 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     toolbarLayout->setSpacing(6);
     m_tabs = new SessionTabBar;
     m_tabs->setObjectName(QStringLiteral("terminalSessionTabs"));
+    m_tabs->setProperty("managementActive", true);
     auto *leftAlignedStyle = new LeftAlignedTabStyle;
     leftAlignedStyle->setParent(m_tabs);
     m_tabs->setStyle(leftAlignedStyle);
@@ -356,12 +361,44 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     closeAllAction->setObjectName(QStringLiteral("terminalCloseAllAction"));
     // 标签栏保持完整可用宽度，具体标签通过样式提示从左侧开始排列。
     // 不能压缩 QTabBar 本身：macOS 原生样式会因此停止绘制标签。
+    auto *management = new QToolButton;
+    management->setObjectName(QStringLiteral("connectionManagerTab"));
+    management->installEventFilter(this);
+    management->setText(QStringLiteral("连接管理"));
+    management->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    management->setIcon(terminalToolIcon(QStringLiteral(":/assets/home.svg")));
+    management->setIconSize(QSize(16, 16));
+    management->setAutoRaise(true);
+    management->setAccessibleName(QStringLiteral("连接管理"));
+    management->setCheckable(true);
+    management->setChecked(true);
+    management->setFixedSize(32, 28);
+    management->setToolTip(QStringLiteral("连接管理 · 服务器、凭据与访问历史"));
+    toolbarLayout->addWidget(management);
+    connect(AppSettings::instance(), &AppSettings::changed, management, [management](const QString &) {
+        management->setIcon(terminalToolIcon(QStringLiteral(":/assets/home.svg")));
+    });
     toolbarLayout->addWidget(m_tabs, 1);
+    connect(management, &QToolButton::clicked, this, [this, management] {
+        management->setChecked(true);
+        showServerManager();
+    });
     auto *newTabButton = new QToolButton(toolbar);
     newTabButton->setObjectName(QStringLiteral("terminalNewTabButton"));
     newTabButton->setText(QStringLiteral("+"));
-    newTabButton->setToolTip(QStringLiteral("服务器管理 / 新建连接"));
-    newTabButton->setAccessibleName(QStringLiteral("打开服务器管理"));
+    newTabButton->setToolTip(QStringLiteral("打开会话"));
+    newTabButton->setAccessibleName(QStringLiteral("打开会话"));
+    newTabButton->setIcon(QIcon(QStringLiteral(":/assets/add.svg")));
+    newTabButton->setPopupMode(QToolButton::InstantPopup);
+    auto *sessionMenu = new QMenu(newTabButton);
+    sessionMenu->setObjectName(QStringLiteral("newSessionMenu"));
+    auto *local = sessionMenu->addAction(QStringLiteral("本地终端"));
+    local->setObjectName(QStringLiteral("localTerminalAction"));
+    auto *saved = sessionMenu->addAction(QStringLiteral("连接服务器…"));
+    saved->setObjectName(QStringLiteral("openSavedConnectionAction"));
+    connect(local, &QAction::triggered, this, [this] { openLocalTerminal(); });
+    connect(saved, &QAction::triggered, this, &TerminalWorkspace::savedConnectionRequested);
+    newTabButton->setMenu(sessionMenu);
     newTabButton->setFixedSize(28, 28);
     toolbar->setControls(m_tabs, newTabButton);
 
@@ -370,13 +407,19 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     sessionsLayout->addWidget(m_stack, 1);
     m_viewStack->addWidget(m_emptyPage);
     m_viewStack->addWidget(m_sessionsPage);
-    connect(m_viewStack, &QStackedWidget::currentChanged, this, [this] {
+    connect(m_viewStack, &QStackedWidget::currentChanged, this, [this, management] {
         if (isHomePageVisible()) restoreExpandedFileWorkspace();
-        emit homePageVisibilityChanged(isHomePageVisible());
+        const bool home = isHomePageVisible();
+        m_tabs->setProperty("managementActive", home);
+        management->setChecked(home);
+        m_tabs->style()->unpolish(m_tabs);
+        m_tabs->style()->polish(m_tabs);
+        emit tabsChanged();
+        emit homePageVisibilityChanged(home);
         updateLatencyProbes();
     });
     connect(AppSettings::instance(), &AppSettings::changed, this, [this](const QString &key) {
-        if (key == QStringLiteral("general/showLatency") || key.startsWith(QStringLiteral("proxy/")))
+        if (key.isEmpty() || key == QStringLiteral("general/showLatency") || key.startsWith(QStringLiteral("proxy/")))
             updateLatencyProbes(true);
     });
     layout->addWidget(toolbar);
@@ -396,7 +439,6 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
         m_viewStack->setCurrentWidget(m_sessionsPage);
         publishActiveSession();
     });
-    connect(newTabButton, &QToolButton::clicked, this, &TerminalWorkspace::showServerManager);
     connect(m_tabs, &QTabBar::tabCloseRequested, this, &TerminalWorkspace::closeSession);
     connect(m_tabs, &QTabBar::customContextMenuRequested, this,
         [this](const QPoint &position) {
@@ -433,6 +475,10 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     });
     connect(clearAction, &QAction::triggered, this, [this] {
         if (m_tabContextIndex < 0 || m_tabContextIndex >= m_stack->count()) return;
+        if (m_stack->widget(m_tabContextIndex)->property("localTerminalTab").toBool()) {
+            if (auto *view = m_stack->widget(m_tabContextIndex)->findChild<TerminalView *>()) view->clear();
+            return;
+        }
         if (auto *panel = (activePane(m_stack->widget(m_tabContextIndex)) ? activePane(m_stack->widget(m_tabContextIndex))->findChild<TerminalPanel *>() : nullptr)) {
             panel->clearTerminal();
         }
@@ -464,20 +510,6 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     connect(AppSettings::instance(), &AppSettings::changed, this, [this](const QString &key) {
         if (key.isEmpty() || key.startsWith("tabs/")) for (int i=0;i<m_stack->count();++i) updateTabPresentation(m_stack->widget(i));
     });
-    if(m_repository && AppSettings::value("general/openTerminal").toBool()) {
-        const auto state=m_repository->loadTerminalState();
-        const auto servers=m_repository->loadServers();
-        for(const auto &id:state.serverIds) {
-            const auto found=std::find_if(servers.cbegin(),servers.cend(),[&id](const auto &p){return p.id==id;});
-            if(found!=servers.cend() && found->connectionMode!=ConnectionMode::Rdp)addSession(*found,false,false,false);
-        }
-        if(m_tabs->count()) {
-            const QSignalBlocker blocker(m_tabs);
-            const int index=qBound(0,state.currentIndex,m_tabs->count()-1);
-            m_tabs->setCurrentIndex(index);m_stack->setCurrentIndex(index);
-            m_viewStack->setCurrentWidget(m_sessionsPage);publishActiveSession();
-        }
-    }
     refreshRecentLogins();
     updateWorkspaceState();
 }
@@ -497,16 +529,46 @@ void TerminalWorkspace::showSettings(QWidget *page)
     m_tabs->setCurrentIndex(index); m_stack->setCurrentIndex(index); updateWorkspaceState(); emit tabsChanged();
 }
 
+void TerminalWorkspace::openLocalTerminal(bool startNow, const ServerProfile &localOptions)
+{
+    restoreExpandedFileWorkspace();
+    auto profile = local::profile();
+    profile.remoteShell = localOptions.remoteShell;
+    profile.localShellArguments = localOptions.localShellArguments;
+    profile.localDirectory = localOptions.localDirectory;
+    addSession(profile, true, false, startNow);
+}
+
+void TerminalWorkspace::initializeStartup(const ServerProfile &localOptions)
+{
+    if (m_startupInitialized) return;
+    m_startupInitialized = true;
+    // Startup is explicit: constructing a widget (including deployment probes)
+    // must not execute a user's shell profiles. Never restore remote tab state.
+    if (m_tabs->count() == 0 && AppSettings::value("general/openTerminal").toBool())
+        openLocalTerminal(true, localOptions);
+}
+
 void TerminalWorkspace::setServerManager(QWidget *manager)
 {
-    if (manager) m_serverManagerPage->layout()->addWidget(manager);
+    if (!manager) return;
+    m_serverManagerPage->layout()->addWidget(manager);
+    if (auto *hosts = qobject_cast<HostSidebar *>(manager)) {
+        hosts->headerActions()->setFixedHeight(m_homeTabs->tabBar()->sizeHint().height());
+        m_homeTabs->setCornerWidget(hosts->headerActions());
+        const auto updateCount = [this](int count) {
+            m_homeTabs->setTabText(0, QStringLiteral("服务器 %1").arg(count));
+        };
+        connect(hosts, &HostSidebar::serversChanged, this, updateCount);
+        updateCount(hosts->servers().size());
+    }
 }
 
 void TerminalWorkspace::showServerManager()
 {
     // Only switch the view. Existing SSH channels, monitor sampling and SFTP
     // state belong to the session tabs and must remain untouched.
-    m_homeTabs->setCurrentIndex(1);
+    m_homeTabs->setCurrentIndex(0);
     m_viewStack->setCurrentWidget(m_emptyPage);
 }
 
@@ -514,7 +576,7 @@ void TerminalWorkspace::showCredentialManager()
 {
     // Credential records live on the home page beside server management.
     // Keeping this navigation separate from session tabs preserves active SSH work.
-    m_homeTabs->setCurrentIndex(2);
+    m_homeTabs->setCurrentIndex(1);
     m_viewStack->setCurrentWidget(m_emptyPage);
 }
 
@@ -582,7 +644,8 @@ void TerminalWorkspace::updateTabSelection()
 int TerminalWorkspace::sessionCount() const
 {
     int count = 0;
-    for (int i = 0; i < m_stack->count(); ++i) if (!panes(m_stack->widget(i)).isEmpty()) ++count;
+    for (int i = 0; i < m_stack->count(); ++i)
+        if (!panes(m_stack->widget(i)).isEmpty()) ++count;
     return count;
 }
 
@@ -721,20 +784,27 @@ void TerminalWorkspace::setPaneFileWorkspaceVisible(QWidget *pane, bool visible)
 
 void TerminalWorkspace::setPaneFileWorkspaceExpanded(QWidget *pane, bool expanded)
 {
+    setPaneAreaExpanded(pane, 0, expanded);
+}
+
+void TerminalWorkspace::setPaneAreaExpanded(QWidget *pane, int area, bool expanded)
+{
     if (!expanded) {
-        if (m_expandedFilePane == pane) restoreExpandedFileWorkspace();
+        if (m_expandedFilePane == pane && m_expandedArea == area) restoreExpandedFileWorkspace();
         return;
     }
-    if (m_expandedFilePane == pane) return;
+    if (m_expandedFilePane == pane && m_expandedArea == area) return;
     restoreExpandedFileWorkspace();
     auto *group = pane ? pane->property("terminalGroupPage").value<QWidget *>() : nullptr;
     if (!group || m_stack->currentWidget() != group) return;
-    setPaneFileWorkspaceVisible(pane, true);
+    if (area == 0) setPaneFileWorkspaceVisible(pane, true);
     activatePane(pane);
     m_expandedFilePane = pane;
+    m_expandedArea = area;
     // Keep the widgets in their own pane. No editor, session, or splitter is
     // reparented, and hidden terminals keep their original remote PTY size.
     for (auto *view : group->findChildren<TerminalView *>()) {
+        if (area == 1 && pane->isAncestorOf(view)) continue;
         view->suspendGridResize();
         m_expansionSuspendedViews.append(view);
     }
@@ -755,17 +825,33 @@ void TerminalWorkspace::setPaneFileWorkspaceExpanded(QWidget *pane, bool expande
                 if (auto *sibling = splitter->widget(index); sibling != branch) hideForExpansion(sibling);
         }
     }
-    hideForExpansion(pane->findChild<QStackedWidget *>(QStringLiteral("terminalModeStack")));
-    // Maximise the browser only; the full-height editor remains its right-hand
-    // sibling. Restore both horizontal and vertical ratios afterwards.
-    hideForExpansion(pane->findChild<QFrame *>(QStringLiteral("terminalPaneHeader")));
-    pane->findChild<FilePanel *>()->setExpanded(true);
+    if (area == 0) {
+        hideForExpansion(pane->findChild<QStackedWidget *>(QStringLiteral("terminalModeStack")));
+        // Preserve the existing file-browser zoom behaviour beside the editor.
+        hideForExpansion(pane->findChild<QFrame *>(QStringLiteral("terminalPaneHeader")));
+        pane->findChild<FilePanel *>()->setExpanded(true);
+    } else if (area == 1) {
+        hideForExpansion(pane->findChild<QWidget *>(QStringLiteral("fileWorkspacePane")));
+        hideForExpansion(pane->findChild<RemoteFileEditor *>());
+        auto *button = pane->findChild<QToolButton *>(QStringLiteral("terminalPaneExpandButton"));
+        button->setChecked(true);
+        button->setIcon(terminalToolIcon(":/assets/file-area-restore.svg"));
+        button->setToolTip(QStringLiteral("还原终端区")); button->setAccessibleName(button->toolTip());
+    } else {
+        hideForExpansion(pane->findChild<QWidget *>(QStringLiteral("terminalCommandColumn")));
+        if (auto *editor = pane->findChild<RemoteFileEditor *>()) editor->setExpanded(true);
+    }
 }
 
 void TerminalWorkspace::restoreExpandedFileWorkspace()
 {
     if (!m_expandedFilePane) return;
     if (auto *files = m_expandedFilePane->findChild<FilePanel *>()) files->setExpanded(false);
+    if (auto *button = m_expandedFilePane->findChild<QToolButton *>(QStringLiteral("terminalPaneExpandButton"))) {
+        button->setChecked(false); button->setIcon(terminalToolIcon(":/assets/file-area-expand.svg"));
+        button->setToolTip(QStringLiteral("放大终端区")); button->setAccessibleName(button->toolTip());
+    }
+    if (auto *editor = m_expandedFilePane->findChild<RemoteFileEditor *>()) editor->setExpanded(false);
     for (const auto &widget : m_expansionHiddenWidgets) if (widget) widget->show();
     for (const auto &[splitter, state] : m_expansionSplitStates) if (splitter) splitter->restoreState(state);
     // Let layouts settle before restoring terminal grid updates; otherwise a
@@ -824,11 +910,20 @@ int TerminalWorkspace::activePaneCount() const
 void TerminalWorkspace::setNativeTitlebarTabs(bool enabled)
 {
     m_nativeTitlebarTabs = enabled;
-    m_tabToolbar->setVisible(!enabled && m_tabs->count() > 0);
+    m_tabToolbar->setVisible(!enabled);
 }
 
 bool TerminalWorkspace::eventFilter(QObject *watched, QEvent *event)
 {
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange) {
+        if (auto *button = qobject_cast<QToolButton *>(watched);
+            button) {
+            if (button->objectName() == QStringLiteral("terminalPaneExpandButton"))
+                button->setIcon(terminalToolIcon(button->isChecked() ? ":/assets/file-area-restore.svg" : ":/assets/file-area-expand.svg"));
+            else if (button->objectName() == QStringLiteral("connectionManagerTab"))
+                button->setIcon(terminalToolIcon(QStringLiteral(":/assets/home.svg")));
+        }
+    }
     if (watched == m_tabs && event->type() == QEvent::MouseButtonPress) {
         const auto *mouse = static_cast<QMouseEvent *>(event);
         if (mouse->button() == Qt::LeftButton) {
@@ -975,6 +1070,7 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
             page->setProperty("paneEditorSplitSizes", QVariant::fromValue(paneEditorSplitter->sizes()));
     });
     connect(files, &FilePanel::fileOpenRequested, page, [this, page, session, paneEditorSplitter](const QString &path) {
+        restoreExpandedFileWorkspace();
         TerminalGridResizePause resizePause(this, page);
         auto *editor = paneEditorSplitter->findChild<RemoteFileEditor *>(QString{}, Qt::FindDirectChildrenOnly);
         if (editor) {
@@ -983,6 +1079,12 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
         }
         const auto profile = page->property("serverProfile").value<ServerProfile>();
         editor = new RemoteFileEditor(session, profile.name, path, paneEditorSplitter);
+        connect(editor, &RemoteFileEditor::expansionRequested, this, [this, page](bool expanded) {
+            setPaneAreaExpanded(page, 2, expanded);
+        });
+        connect(editor, &RemoteFileEditor::closing, this, [this, page] {
+            if (m_expandedFilePane == page) restoreExpandedFileWorkspace();
+        });
         paneEditorSplitter->addWidget(editor);
         paneEditorSplitter->setStretchFactor(0, 1);
         paneEditorSplitter->setStretchFactor(1, 1);
@@ -1000,7 +1102,9 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
     auto *headerLayout = new QHBoxLayout(header);
     headerLayout->setContentsMargins(8, 2, 4, 2);
     headerLayout->setSpacing(4);
-    auto *identity = new PaneIdentityLabel(QStringLiteral("%1@%2:%3").arg(profile.user, profile.host).arg(profile.port));
+    auto *identity = new PaneIdentityLabel(profile.connectionMode == ConnectionMode::Local
+        ? QStringLiteral("%1@本机 · %2").arg(profile.user, profile.os)
+        : QStringLiteral("%1@%2:%3").arg(profile.user, profile.host).arg(profile.port));
     identity->setObjectName(QStringLiteral("terminalPaneIdentity"));
     headerLayout->addWidget(identity);
     auto *modes = new QTabBar; modes->setObjectName("terminalModeTabs");
@@ -1038,9 +1142,17 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
         modeStack->setCurrentIndex(index); activatePane(page);
     });
     auto *modeShortcut = new QShortcut(page); modeShortcut->setContext(Qt::WidgetWithChildrenShortcut);
-    const auto updateModeShortcut = [modeShortcut] { modeShortcut->setKey(QKeySequence(QSettings().value("shortcuts/agent","Ctrl+Shift+A").toString())); };
+    const auto updateModeShortcut = [modeShortcut] { modeShortcut->setKey(QKeySequence(AppSettings::value("shortcuts/agent").toString())); };
     connect(modeShortcut, &QShortcut::activated, modes, [modes]{modes->setCurrentIndex(1-modes->currentIndex());});
     connect(AppSettings::instance(), &AppSettings::changed, page, [updateModeShortcut](const QString &){updateModeShortcut();}); updateModeShortcut();
+    auto *expand = new QToolButton;
+    expand->setObjectName(QStringLiteral("terminalPaneExpandButton"));
+    expand->setCheckable(true); expand->setAutoRaise(true); expand->setFixedSize(22, 22);
+    expand->setIconSize(QSize(16, 16));
+    expand->setIcon(terminalToolIcon(":/assets/file-area-expand.svg"));
+    expand->setToolTip(QStringLiteral("放大终端区")); expand->setAccessibleName(expand->toolTip());
+    connect(expand, &QToolButton::clicked, this, [this, page](bool expanded) {setPaneAreaExpanded(page, 1, expanded);});
+    headerLayout->addWidget(expand);
     auto *more = new QToolButton;
     more->setObjectName(QStringLiteral("terminalPaneMoreButton"));
     more->setText(QStringLiteral("⋮"));
@@ -1060,13 +1172,8 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
     splitHorizontal->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_E));
 #endif
     const auto updateSplitKeys = [splitVertical, splitHorizontal] {
-#ifdef Q_OS_MACOS
-        const QString vertical = "Ctrl+D", horizontal = "Ctrl+Shift+D";
-#else
-        const QString vertical = "Ctrl+Shift+D", horizontal = "Ctrl+Shift+E";
-#endif
-        splitVertical->setShortcut(QKeySequence(QSettings().value("shortcuts/splitVertical",vertical).toString()));
-        splitHorizontal->setShortcut(QKeySequence(QSettings().value("shortcuts/splitHorizontal",horizontal).toString()));
+        splitVertical->setShortcut(QKeySequence(AppSettings::value("shortcuts/splitVertical").toString()));
+        splitHorizontal->setShortcut(QKeySequence(AppSettings::value("shortcuts/splitHorizontal").toString()));
     };
     connect(AppSettings::instance(), &AppSettings::changed, page, [updateSplitKeys](const QString &){updateSplitKeys();}); updateSplitKeys();
     for (auto *action : {splitVertical, splitHorizontal}) {
@@ -1082,7 +1189,7 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
     menu->addSeparator();
     auto *fileAction = menu->addAction(QStringLiteral("显示 / 隐藏文件管理"));
     page->addAction(fileAction); fileAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
-    const auto updateFileKey = [fileAction] {fileAction->setShortcut(QKeySequence(QSettings().value("shortcuts/files","Ctrl+Shift+F").toString()));};
+    const auto updateFileKey = [fileAction] {fileAction->setShortcut(QKeySequence(AppSettings::value("shortcuts/files").toString()));};
     connect(AppSettings::instance(), &AppSettings::changed, page, [updateFileKey](const QString &){updateFileKey();}); updateFileKey();
     connect(fileAction, &QAction::triggered, this, [this, page] {
         activatePane(page);
@@ -1128,7 +1235,7 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
         page->setProperty("terminalConnectionPhase", static_cast<int>(phase));
         page->setProperty("connectionMessage", message);
         updateTabPresentation(page->property("terminalGroupPage").value<QWidget *>());
-        if (connected && m_repository) {
+        if (connected && m_repository && profile.connectionMode != ConnectionMode::Local) {
             m_repository->recordSuccessfulLogin(profile.id);
             refreshRecentLogins();
         }
@@ -1410,7 +1517,7 @@ void TerminalWorkspace::requestCloseSessions(const QList<QPointer<QWidget>> &pag
     const QScopedValueRollback confirming(m_confirmingClose, true);
     QString text;
     if (pages.size() == 1 && pages.first()) {
-        const auto profile = pages.first()->property("serverProfile").value<ServerProfile>();
+        auto profile = pages.first()->property("serverProfile").value<ServerProfile>();
         text = pages.first()->objectName() == QStringLiteral("terminalSplitPane")
             ? QStringLiteral("确认关闭“%1”的当前分屏？").arg(profile.name)
             : QStringLiteral("确认关闭“%1”的标签页及其所有分屏？").arg(profile.name);
@@ -1420,7 +1527,7 @@ void TerminalWorkspace::requestCloseSessions(const QList<QPointer<QWidget>> &pag
     QMessageBox dialog(QMessageBox::Question, title, text, QMessageBox::Yes | QMessageBox::Cancel, this);
     dialog.setObjectName(QStringLiteral("terminalCloseConfirmation"));
     dialog.setTextFormat(Qt::PlainText);
-    dialog.setInformativeText(QStringLiteral("关闭会断开对应 SSH 会话，并停止该会话中进行的文件传输。"));
+    dialog.setInformativeText(QStringLiteral("关闭会结束对应 SSH 会话和文件传输；本地终端会结束其 Shell 及进程组，未完成的本机任务可能中断。"));
     dialog.button(QMessageBox::Yes)->setText(QStringLiteral("关闭会话"));
     dialog.button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
     dialog.setDefaultButton(QMessageBox::Cancel);
@@ -1491,7 +1598,7 @@ void TerminalWorkspace::updateWorkspaceState()
 {
     if (!m_viewStack) return;
     if (m_tabs->count() == 0) {
-        if (m_tabToolbar) m_tabToolbar->hide();
+        if (m_tabToolbar) m_tabToolbar->setVisible(!m_nativeTitlebarTabs);
         refreshRecentLogins();
         m_viewStack->setCurrentWidget(m_emptyPage);
     } else {
@@ -1531,7 +1638,7 @@ void TerminalWorkspace::persistState()
 void TerminalWorkspace::publishActiveSession()
 {
     auto *pane = currentPane();
-    if (!pane) return;
+    if (!pane) { updateLatencyProbes(); return; }
     const auto profile = pane->property("serverProfile").value<ServerProfile>();
     auto *session = pane->findChild<SshSession *>();
     if (auto *files = pane->findChild<FilePanel *>()) files->updateServer(profile);
@@ -1623,7 +1730,10 @@ QStringList TerminalWorkspace::serverIds() const
 {
     QStringList result;
     for (int index = 0; index < m_stack->count(); ++index)
-        for (auto *pane : panes(m_stack->widget(index))) result.append(pane->property("serverProfile").value<ServerProfile>().id);
+        for (auto *pane : panes(m_stack->widget(index))) {
+            const auto profile = pane->property("serverProfile").value<ServerProfile>();
+            if (profile.connectionMode != ConnectionMode::Local) result.append(profile.id);
+        }
     return result;
 }
 

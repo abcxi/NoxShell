@@ -23,6 +23,11 @@ public:
     static QVariant value(const QString &key);
     static QVariant defaultValue(const QString &key);
     static QVariantMap defaults();
+    static QVariantMap shortcutDefaults();
+    static QString shortcutError(const QString &key, const QString &sequence, const QVariantMap &overrides = {});
+    static QByteArray exportSettings();
+    // Validate the entire document before applying; never imports credentials.
+    static QString importSettings(const QByteArray &document);
     static QList<HighlightRule> highlightRules();
     static void saveHighlightRules(const QList<HighlightRule> &rules);
     static QNetworkProxy proxyFor(const QString &host, quint16 port);

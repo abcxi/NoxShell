@@ -9,9 +9,9 @@ namespace noxshell::ui {
 
 void applyMacApplicationAppearance(int themeMode);
 bool installMacTitleBarControls(QMainWindow *window,
-    std::function<void()> addConnection,
-    std::function<void()> openCredentialManager,
+    std::function<void()> openSavedConnection,
     std::function<void()> openServerManager,
+    std::function<void()> openLocalTerminal,
     std::function<void()> toggleMonitor,
     std::function<void()> openTerminalSettings,
     std::function<void(int)> selectTheme,

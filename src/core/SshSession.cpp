@@ -1,4 +1,5 @@
 #include "SshSession.h"
+#include "SafeRemoval.h"
 #include "AppSettings.h"
 #include <QStandardPaths>
 
@@ -6,6 +7,7 @@
 #include "CredentialStore.h"
 #include "ServerRepository.h"
 #include "ServerTools.h"
+#include "LocalAgentProcess.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -49,7 +51,7 @@ SshSession::SshSession(ServerRepository *repository, CredentialStore *credential
     idleTimer->start();
     connect(this,&SshSession::rawOutputReceived,this,&SshSession::logOutput);
     connect(AppSettings::instance(),&AppSettings::changed,this,[this](const QString &key){
-        if(key=="terminal/sessionLog" && !AppSettings::value(key).toBool())m_sessionLog.close();
+        if((key.isEmpty() || key=="terminal/sessionLog") && !AppSettings::value("terminal/sessionLog").toBool())m_sessionLog.close();
     });
     qRegisterMetaType<ServerProfile>();
     qRegisterMetaType<MetricSample>();
@@ -120,6 +122,7 @@ SshSession::SshSession(ServerRepository *repository, CredentialStore *credential
     connect(m_worker, &Libssh2Worker::homeDirectoryResolved, this,
         [this](quint64 requestId, const QString &path) {
             if (static_cast<quint32>(requestId >> 32) != m_directoryGeneration) return;
+            m_resolvedHomePath = QDir::cleanPath(path);
             emit homeDirectoryResolved(path);
         });
     connect(m_worker, &Libssh2Worker::homeDirectoryResolutionFailed, this,
@@ -191,6 +194,9 @@ SshSession::SshSession(ServerRepository *repository, CredentialStore *credential
 
 SshSession::~SshSession()
 {
+    if (m_localActive) m_localActive->store(false);
+    if (m_localTool) m_localTool->store(false);
+    if (m_localProcess) { QObject::disconnect(m_localProcess, nullptr, this, nullptr); m_localProcess->stop(); }
     if (m_workerThread.isRunning()) {
         if (m_activeTransferTaskId) m_worker->cancelTransfer(m_activeTransferTaskId);
         m_worker->cancelConnection();
@@ -251,7 +257,9 @@ void SshSession::connectToImpl(const ServerProfile &profile, bool suppliedSecret
     m_previousMetrics.reset();
     m_pendingFingerprint.clear();
     m_pendingAlgorithm.clear();
-    restoreTransferQueue();
+    if (!isLocal()) restoreTransferQueue();
+
+    if (isLocal()) { connectLocal(); return; }
 
     if (m_demo) {
         connectDemo();
@@ -307,6 +315,7 @@ void SshSession::connectToImpl(const ServerProfile &profile, bool suppliedSecret
 
 void SshSession::handleConnectionChanged(bool connected, const QString &message, quint64 generation)
 {
+    if (isLocal()) return;
     if (generation != m_transportGeneration) return;
     m_connected = connected;
     m_connecting = !connected && (message.startsWith(QStringLiteral("正在"))
@@ -374,6 +383,12 @@ void SshSession::rememberSuccessfulCredential()
 
 void SshSession::disconnectFromHost()
 {
+    cancelRemoval();
+    m_resolvedHomePath.clear();
+    if (m_localTool) m_localTool->store(false);
+    if (m_localActive) m_localActive->store(false);
+    if (m_localTransfer) m_localTransfer->store(false);
+    if (m_localProcess) m_localProcess->stop();
     m_sessionLog.close();
     cancelServerTool();
     if (const auto request = std::exchange(m_serverToolRequest, 0))
@@ -414,6 +429,7 @@ void SshSession::disconnectFromHost()
 
 void SshSession::execute(const QString &command)
 {
+    if (isLocal()) { sendInput(command.toUtf8() + '\n'); return; }
     if (!command.isEmpty()) m_lastTerminalInput.start();
     if (m_demo) {
         executeDemo(command);
@@ -424,6 +440,7 @@ void SshSession::execute(const QString &command)
 
 void SshSession::sendInput(const QByteArray &data)
 {
+    if (isLocal()) { if (m_connected && m_localProcess) m_localProcess->write(data); return; }
     if (!data.isEmpty()) m_lastTerminalInput.start();
     if (m_demo) {
         for (char byte : data) {
@@ -456,11 +473,34 @@ void SshSession::sendInput(const QByteArray &data)
 
 void SshSession::resizeTerminal(int columns, int rows, int pixelWidth, int pixelHeight)
 {
+    // Geometry often arrives before a transport exists, especially at startup.
+    m_terminalColumns = qBound(10, columns, 500);
+    m_terminalRows = qBound(2, rows, 500);
+    if (isLocal()) { if (m_localProcess) m_localProcess->resize(columns, rows); return; }
     if (!m_demo) emit terminalResizeRequested(columns, rows, pixelWidth, pixelHeight);
 }
 
 void SshSession::requestMetrics()
 {
+    if (isLocal()) {
+        if (!m_connected || m_metricsInFlight) return;
+        m_metricsInFlight = true;
+        const auto state = m_localSnapshot;
+        const bool processes = !m_localProcessClock.isValid() || m_localProcessClock.elapsed() >= 5000;
+        const bool disks = !m_localDiskClock.isValid() || m_localDiskClock.elapsed() >= 30000;
+        if (processes) m_localProcessClock.start();
+        if (disks) m_localDiskClock.start();
+        postLocal([state, processes, disks](const auto &active) {
+            auto result = local::metrics(active, processes, disks);
+            if (*state) LinuxMetricsParser::retainSlowMetrics(result.snapshot, **state);
+            return result;
+        }, [this, state](const auto &result) {
+            m_metricsInFlight = false;
+            const auto sample = LinuxMetricsParser::calculate(result.snapshot, *state ? &**state : nullptr);
+            *state = result.snapshot; m_lastMetricSample = sample; emit metricSampleReceived(sample);
+        });
+        return;
+    }
     if (m_serverToolRequest) return;
     // Background exec uses the interactive worker: never enqueue blocking
     // samples while vi/top is active, or while the user is typing.
@@ -536,6 +576,16 @@ void SshSession::listDirectory(const QString &path)
         return;
     }
     m_pendingDirectories.insert(normalized, requestId);
+    if (isLocal()) {
+        postLocal([normalized](const auto &active) {return local::list(normalized, active);},
+            [this, normalized, requestId](const auto &result) {
+                if (m_pendingDirectories.value(normalized) != requestId) return;
+                m_pendingDirectories.remove(normalized);
+                if (result.error.isEmpty()) emit directoryListed(normalized, result.entries);
+                else emit directoryListingFailed(normalized, result.error);
+            });
+        return;
+    }
     if (!m_demo) {
         emit listDirectoryRequested(requestId, normalized);
         return;
@@ -549,6 +599,15 @@ void SshSession::listDirectory(const QString &path)
 
 quint64 SshSession::calculateDirectorySize(const QString &path)
 {
+    if (isLocal()) {
+        if (!m_connected || m_directorySizeRequest) return 0;
+        const auto request = m_directorySizeRequest = nextFileRequestId();
+        postLocal([path](const auto &active) {return local::directorySize(path, active);}, [this, request, path](const auto &r) {
+            if (m_directorySizeRequest != request) return;
+            m_directorySizeRequest = 0; emit directorySizeCalculated(request, path, r.bytes, r.error);
+        });
+        return request;
+    }
     if (m_serverToolRequest) {
         const auto request = nextFileRequestId();
         QTimer::singleShot(0, this, [this, request, path] {
@@ -597,6 +656,17 @@ quint64 SshSession::runServerTool(const QJsonObject &options)
     const auto request = nextFileRequestId();
     m_serverToolRequest = request;
     m_worker->setDesiredDirectorySizeRequest(request);
+    if (isLocal()) {
+        if (m_profile.os != QStringLiteral("linux")) {
+            QTimer::singleShot(0, this, [this, request] {
+                handleServerToolFinished(request, {}, QStringLiteral("此管理工具仅支持 Linux；当前本地系统为 %1。可继续使用本地终端、监控和文件管理。").arg(m_profile.os));
+            });
+            return request;
+        }
+        const auto cancel = m_localTool = std::make_shared<std::atomic_bool>(true);
+        postLocal([command, cancel](const auto &) {return local::command(command, cancel);}, [this, request](const auto &r) {handleServerToolFinished(request, r.data, r.error);});
+        return request;
+    }
     emit serverToolRequested(request, command);
     return request;
 }
@@ -615,13 +685,18 @@ quint64 SshSession::runAgentCommand(const QString &command)
     if (!helper.open(QIODevice::ReadOnly)) {m_serverToolRequest=0;m_agentCommandRequest=false;return 0;}
     auto source=helper.readAll(); source.replace("'", "'\\''");
     script += "exec python3 -u -c '" + source + "' '" + command.toUtf8().toBase64() + "'";
-    emit serverToolRequested(request, script);
+    if (isLocal()) {
+        const auto cancel = m_localTool = std::make_shared<std::atomic_bool>(true);
+        postLocal([script, cancel](const auto &) {return local::command(script, cancel);}, [this, request](const auto &r) {handleServerToolFinished(request, r.data, r.error);});
+    }
+    else emit serverToolRequested(request, script);
     return request;
 }
 
 void SshSession::cancelAgentCommand()
 {
     if (!m_agentCommandRequest || !m_serverToolRequest) return;
+    if (m_localTool) m_localTool->store(false);
     m_worker->setDesiredDirectorySizeRequest(0);
 }
 
@@ -635,6 +710,7 @@ void SshSession::handleServerToolFinished(quint64 request, const QByteArray &out
 
 void SshSession::cancelServerTool(quint64 expectedRequest)
 {
+    if (m_localTool && m_serverToolRequest && (!expectedRequest || expectedRequest == m_serverToolRequest)) m_localTool->store(false);
     if (m_serverToolRequest && (!expectedRequest || expectedRequest == m_serverToolRequest))
         m_worker->setDesiredDirectorySizeRequest(0);
 }
@@ -646,6 +722,13 @@ void SshSession::requestHomeDirectory()
         return;
     }
     const auto requestId = nextFileRequestId();
+    if (isLocal()) {
+        const auto home = m_profile.localDirectory.isEmpty() ? QDir::homePath() : m_profile.localDirectory;
+        QTimer::singleShot(0, this, [this, requestId, home] {
+            if (m_connected && (requestId >> 32) == m_directoryGeneration) emit homeDirectoryResolved(home);
+        });
+        return;
+    }
     if (!m_demo) {
         emit homeDirectoryRequested(requestId);
         return;
@@ -686,6 +769,13 @@ void SshSession::downloadFile(const QString &remotePath, const QString &localPat
 quint64 SshSession::readFile(const QString &remotePath, quint64 maxBytes)
 {
     const auto requestId = nextFileRequestId();
+    if (isLocal() && m_connected) {
+        postLocal([remotePath, maxBytes](const auto &) {return local::read(remotePath, maxBytes);}, [this, requestId, remotePath](const auto &r) {
+            if (r.error.isEmpty()) emit remoteFileRead(requestId, remotePath, r.data);
+            else emit remoteFileReadFailed(requestId, remotePath, r.error);
+        });
+        return requestId;
+    }
     if (!m_connected) {
         emit remoteFileReadFailed(requestId, remotePath, QStringLiteral("SSH 会话未连接"));
         return requestId;
@@ -720,6 +810,13 @@ quint64 SshSession::readFile(const QString &remotePath, quint64 maxBytes)
 quint64 SshSession::writeFile(const QString &remotePath, const QByteArray &data, bool overwrite)
 {
     const auto requestId = nextFileRequestId();
+    if (isLocal() && m_connected) {
+        postLocal([remotePath, data, overwrite](const auto &) {return local::write(remotePath, data, overwrite);}, [this, requestId, remotePath](const auto &r) {
+            if (r.error.isEmpty()) emit remoteFileWritten(requestId, remotePath);
+            else emit remoteFileWriteFailed(requestId, remotePath, r.error);
+        });
+        return requestId;
+    }
     if (!m_connected) {
         emit remoteFileWriteFailed(requestId, remotePath, QStringLiteral("SSH 会话未连接"));
         return requestId;
@@ -801,6 +898,25 @@ void SshSession::startNextTransfer()
     const auto task = *next;
     publishTransferTask(task);
 
+    if (isLocal()) {
+        m_localTransfer = std::make_shared<std::atomic_bool>(true);
+        const auto canceled = m_localTransfer;
+        const auto rate = m_transferRateLimit;
+        postLocal([task, canceled, rate](const auto &active) {
+            return local::copy(task.operation == RemoteFileOperation::Upload ? task.localPath : task.remotePath,
+                task.operation == RemoteFileOperation::Upload ? task.remotePath : task.localPath, active, canceled, rate);
+        }, [this, task](const auto &r) {
+            if (m_activeTransferTaskId != task.id) return;
+            if (r.error.isEmpty()) {
+                const auto index = transferIndex(task.id);
+                if (index >= 0) {m_transferQueue[index].total = r.bytes; m_transferQueue[index].completed = r.bytes;}
+                emit fileOperationProgress(task.operation, task.remotePath, r.bytes, r.bytes);
+            }
+            if (r.error.isEmpty()) {emit fileOperationFinished(task.operation, task.remotePath); finishActiveTransfer(TransferState::Completed);}
+            else {emit fileOperationFailed(task.operation, task.remotePath, r.error); finishActiveTransfer(r.error.startsWith(QStringLiteral("已取消")) ? TransferState::Canceled : TransferState::Failed, r.error);}
+        });
+        return;
+    }
     if (!m_demo) {
         if (task.operation == RemoteFileOperation::Upload) emit uploadFileRequested(task.id, task.localPath, task.remotePath, m_transferRateLimit);
         else emit downloadFileRequested(task.id, task.remotePath, task.localPath, m_transferRateLimit);
@@ -899,6 +1015,7 @@ void SshSession::finishActiveTransfer(TransferState state, const QString &messag
 
 void SshSession::cancelTransfer(quint64 taskId)
 {
+    if (isLocal() && taskId == m_activeTransferTaskId && m_localTransfer) {m_localTransfer->store(false); return;}
     const auto index = transferIndex(taskId);
     if (index < 0) return;
     auto &task = m_transferQueue[index];
@@ -963,6 +1080,7 @@ void SshSession::restoreTransferQueue()
 
 void SshSession::createDirectory(const QString &path)
 {
+    if (isLocal()) {localMutation(RemoteFileOperation::MakeDirectory, path); return;}
     const auto requestId = nextFileRequestId();
     if (!m_connected) {
         emit fileOperationFailed(RemoteFileOperation::MakeDirectory, path, QStringLiteral("SSH 会话未连接"));
@@ -993,6 +1111,7 @@ void SshSession::createDirectory(const QString &path)
 
 void SshSession::renamePath(const QString &sourcePath, const QString &destinationPath)
 {
+    if (isLocal()) {localMutation(RemoteFileOperation::Rename, sourcePath, destinationPath); return;}
     const auto requestId = nextFileRequestId();
     if (!m_connected) {
         emit fileOperationFailed(RemoteFileOperation::Rename, sourcePath, QStringLiteral("SSH 会话未连接"));
@@ -1031,35 +1150,71 @@ void SshSession::renamePath(const QString &sourcePath, const QString &destinatio
 
 void SshSession::removePath(const QString &path, bool directory)
 {
+    if (!removal::allowedPath(path) || (!m_resolvedHomePath.isEmpty() && path == m_resolvedHomePath)) {
+        emit fileOperationFailed(RemoteFileOperation::Remove, path, QStringLiteral("拒绝删除：无效路径、系统目录或用户主目录"));
+        return;
+    }
+    if (isLocal()) {
+        if (!m_connected) {emit fileOperationFailed(RemoteFileOperation::Remove, path, QStringLiteral("本地连接未连接")); return;}
+        const auto cancel = m_localRemoval = std::make_shared<std::atomic_bool>(true);
+        const auto attempt = m_connectionAttempt;
+        postLocal([=, this](const auto &active) {
+            return local::remove(path, directory, active, cancel, [=, this](quint64 done, quint64 total) {
+                QMetaObject::invokeMethod(this, [=, this] {
+                    if (cancel->load() && m_connected && attempt == m_connectionAttempt)
+                        emit fileOperationProgress(RemoteFileOperation::Remove, path, done, total);
+                }, Qt::QueuedConnection);
+            });
+        }, [=, this](const auto &result) {
+            if (result.error.isEmpty()) emit fileOperationFinished(RemoteFileOperation::Remove, path);
+            else emit fileOperationFailed(RemoteFileOperation::Remove, path, result.error);
+        });
+        return;
+    }
     const auto requestId = nextFileRequestId();
     if (!m_connected) {
         emit fileOperationFailed(RemoteFileOperation::Remove, path, QStringLiteral("SSH 会话未连接"));
     } else if (!m_demo) {
+        m_worker->setDesiredRemovalRequest(requestId);
         emit removePathRequested(requestId, path, directory);
     } else {
-        if (directory && !demoEntriesFor(path).isEmpty()) {
-            emit fileOperationFailed(RemoteFileOperation::Remove, path, QStringLiteral("仅支持删除空目录"));
-            return;
-        }
-        const auto parent = QFileInfo(path).path();
-        auto entries = demoEntriesFor(parent);
-        const auto before = entries.size();
-        entries.erase(std::remove_if(entries.begin(), entries.end(), [&path](const RemoteFileEntry &entry) {
-            return entry.path == path;
-        }), entries.end());
-        if (entries.size() == before) {
-            emit fileOperationFailed(RemoteFileOperation::Remove, path, QStringLiteral("目标不存在"));
-            return;
-        }
-        m_demoFileOverrides.insert(parent, entries);
-        m_demoFileOverrides.remove(path);
-        m_demoFileContents.remove(path);
+        removal::Backend io;
+        io.canceled = [] { return false; };
+        io.stat = [this](const QString &name, removal::Node &node) -> QString {
+            for (const auto &entry : demoEntriesFor(QFileInfo(name).path())) if (entry.path == name) {
+                node.directory = entry.directory; node.link = entry.symbolicLink; return {};
+            }
+            return QStringLiteral("目标不存在");
+        };
+        io.list = [this](const QString &name, QStringList &names, int cap) -> QString {
+            const auto entries = demoEntriesFor(name);
+            if (entries.size() > cap) return QStringLiteral("超过删除数量限制");
+            for (const auto &entry : entries) names.append(entry.name);
+            return {};
+        };
+        io.erase = [this](const removal::Node &node) -> QString {
+            const auto parent = QFileInfo(node.path).path();
+            auto entries = demoEntriesFor(parent);
+            entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto &e) {return e.path == node.path;}), entries.end());
+            m_demoFileOverrides.insert(parent, entries);
+            m_demoFileOverrides.remove(node.path); m_demoFileContents.remove(node.path);
+            return {};
+        };
+        const auto error = removal::run(path, directory, io);
+        if (!error.isEmpty()) {emit fileOperationFailed(RemoteFileOperation::Remove, path, error); return;}
         completeDemoOperation(requestId, RemoteFileOperation::Remove, path);
     }
 }
 
+void SshSession::cancelRemoval()
+{
+    if (m_localRemoval) m_localRemoval->store(false);
+    if (m_worker) m_worker->setDesiredRemovalRequest(0);
+}
+
 void SshSession::changePermissions(const QString &path, quint32 permissions, bool recursive, PermissionScope scope)
 {
+    if (isLocal()) {localMutation(RemoteFileOperation::ChangePermissions, path, {}, permissions, recursive); return;}
     const auto requestId = nextFileRequestId();
     if (!m_connected) {
         emit fileOperationFailed(RemoteFileOperation::ChangePermissions, path, QStringLiteral("SSH 会话未连接"));
@@ -1204,7 +1359,8 @@ RemoteFileEntries SshSession::demoEntriesFor(const QString &path) const
             makeEntry(QStringLiteral("docker-compose.yml"), false, 2458, 41),
             makeEntry(QStringLiteral("README.md"), false, 6352, 320)};
     }
-    if (path.startsWith(QStringLiteral("/var/www/app/"))) {
+    // Keep the demonstration tree finite as well (current is an empty leaf).
+    if (path.startsWith(QStringLiteral("/var/www/app/")) && path.count('/') == 4) {
         return {makeEntry(QStringLiteral("README.md"), false, 4096, 12),
             makeEntry(QStringLiteral("current"), true, 0, 3)};
     }

@@ -72,7 +72,7 @@ void CredentialManagerPanel::refresh()
 {
     if (!m_repository) {
         m_edit->setEnabled(false); m_remove->setEnabled(false);
-        m_status->setText(QStringLiteral("密码管理暂不可用"));
+        m_status->setText(QStringLiteral("凭据管理暂不可用"));
         return;
     }
     const auto selected = m_list->currentItem() ? m_list->currentItem()->data(0, Qt::UserRole).toString() : QString{};

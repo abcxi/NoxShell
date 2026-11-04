@@ -32,6 +32,8 @@ signals:
 private:
     void poll();void drain();
     qint64 m_pid{};
+    quint64 m_generation{};
+    bool m_stopping{false};
     int m_descriptor{-1},m_columns{100},m_rows{30};
     QByteArray m_pending;
     QTimer *m_timer{};

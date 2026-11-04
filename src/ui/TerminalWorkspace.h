@@ -57,10 +57,13 @@ public:
     void setServerManager(QWidget *manager);
     void showServerManager();
     void showCredentialManager();
+    void openLocalTerminal(bool startNow = true, const ServerProfile &localOptions = {});
+    void initializeStartup(const ServerProfile &localOptions = {});
     void showSettings(QWidget *page);
     [[nodiscard]] bool isHomePageVisible() const;
 
 signals:
+    void savedConnectionRequested();
     void sessionCountChanged(int count);
     void activeSessionChanged(const ServerProfile &profile, SshSession *session);
     void monitorSessionChanged(QWidget *tabPage, const ServerProfile &profile, SshSession *session);
@@ -85,6 +88,7 @@ private:
     void activatePane(QWidget *pane, bool focus = false);
     void setPaneFileWorkspaceVisible(QWidget *pane, bool visible);
     void setPaneFileWorkspaceExpanded(QWidget *pane, bool expanded);
+    void setPaneAreaExpanded(QWidget *pane, int area, bool expanded); // 0 files, 1 terminal, 2 editor
     void restoreExpandedFileWorkspace();
     void closePane(QWidget *pane);
     void removePane(QWidget *pane);
@@ -131,8 +135,10 @@ private:
     int m_tabContextIndex{-1};
     bool m_fileWorkspaceVisible{true};
     bool m_confirmingClose{false};
+    bool m_startupInitialized{false};
     bool m_nativeTitlebarTabs{false};
     QPointer<QWidget> m_expandedFilePane;
+    int m_expandedArea{};
     QList<QPointer<QWidget>> m_expansionHiddenWidgets;
     QList<QPair<QPointer<QSplitter>, QByteArray>> m_expansionSplitStates;
     QList<QPointer<TerminalView>> m_expansionSuspendedViews;

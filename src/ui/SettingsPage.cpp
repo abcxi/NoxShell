@@ -32,12 +32,15 @@
 #include <QUuid>
 #include <QVBoxLayout>
 #include <QFile>
+#include <QSaveFile>
+#include <QSignalBlocker>
 #include <QUrl>
 #include <QEvent>
 #include <QColorDialog>
 #include <QPainter>
 #include <QDir>
 #include <QProcessEnvironment>
+#include <functional>
 
 namespace noxshell::ui {
 namespace {
@@ -57,6 +60,14 @@ protected:
 };
 QString id(const QString &key) { auto s = key; return "setting_" + s.replace('/', '_'); }
 QPushButton *button(const QString &text, QVBoxLayout *layout) { auto *b = new QPushButton(text); b->setMaximumWidth(250); layout->addWidget(b); return b; }
+void watchSetting(QWidget *control, const QString &key, std::function<void()> refresh)
+{
+    QObject::connect(AppSettings::instance(), &AppSettings::changed, control, [control, key, refresh](const QString &changed) {
+        if (!changed.isEmpty() && changed != key && !(changed.endsWith('/') && key.startsWith(changed))) return;
+        const QSignalBlocker blocker(control);
+        refresh();
+    });
+}
 }
 SettingsPage::SettingsPage(CredentialStore *credentials, QWidget *parent) : QWidget(parent), m_credentials(credentials)
 {
@@ -70,6 +81,17 @@ SettingsPage::SettingsPage(CredentialStore *credentials, QWidget *parent) : QWid
     buildGeneral(); buildAppearance(); buildShortcuts(); buildTabs(); buildAi(); buildAgents(); buildHighlight(); buildProxy(); buildAbout();
     connect(m_navigation, &QListWidget::currentRowChanged, m_pages, &QStackedWidget::setCurrentIndex);
     m_navigation->setCurrentRow(0); refreshStyle();
+    connect(AppSettings::instance(), &AppSettings::changed, this, [this](const QString &key) {
+        if (!key.isEmpty()) return;
+        // Imports/reset can add or remove rules, not just update checkboxes.
+        const int selected = m_pages->currentIndex();
+        auto *previous = m_pages->widget(6);
+        buildHighlight();
+        auto *replacement = m_pages->widget(m_pages->count() - 1);
+        m_pages->removeWidget(replacement); m_pages->removeWidget(previous);
+        m_pages->insertWidget(6, replacement); previous->hide(); previous->setParent(nullptr); previous->deleteLater();
+        m_pages->setCurrentIndex(selected);
+    });
 }
 QVBoxLayout *SettingsPage::page(const QString &title, const QString &description)
 {
@@ -100,6 +122,7 @@ void SettingsPage::toggle(QGridLayout *grid,const QString &key,const QString &ti
 {
     auto *control=new SettingsSwitch; control->setObjectName(id(key)); control->setAccessibleName(title); control->setChecked(AppSettings::value(key).toBool());
     card(grid,title,description,control); connect(control,&QCheckBox::toggled,this,[key](bool b){AppSettings::instance()->setValue(key,b);});
+    watchSetting(control, key, [control,key] {control->setChecked(AppSettings::value(key).toBool());});
 }
 void SettingsPage::choice(QGridLayout *grid,const QString &key,const QString &title,const QStringList &labels,const QStringList &values,const QString &description)
 {
@@ -107,23 +130,25 @@ void SettingsPage::choice(QGridLayout *grid,const QString &key,const QString &ti
     for(int i=0;i<labels.size();++i) control->addItem(labels[i],values[i]);
     control->setCurrentIndex(qMax(0,control->findData(AppSettings::value(key).toString()))); card(grid,title,description,control);
     connect(control,&QComboBox::currentIndexChanged,this,[this,key,control]{AppSettings::instance()->setValue(key,control->currentData()); if(key=="ui/themeMode") emit themeModeRequested(control->currentData().toString());});
+    watchSetting(control, key, [control,key] {control->setCurrentIndex(qMax(0,control->findData(AppSettings::value(key).toString())));});
 }
 void SettingsPage::number(QGridLayout *grid,const QString &key,const QString &title,int low,int high,const QString &description)
 {
     auto *control=new QSpinBox; control->setObjectName(id(key)); control->setRange(low,high); control->setValue(AppSettings::value(key).toInt()); card(grid,title,description,control);
     connect(control,&QSpinBox::valueChanged,this,[key](int n){AppSettings::instance()->setValue(key,n);});
+    watchSetting(control, key, [control,key] {control->setValue(AppSettings::value(key).toInt());});
 }
 void SettingsPage::buildGeneral()
 {
     auto *p=page("通用设置","设置自动保存。终端外观和操作设置即时生效；连接参数在下次连接时应用。"); auto *g=section(p,"基础设置");
-    toggle(g,"general/openTerminal","启动时打开终端","恢复上次保存的服务器标签；关闭后启动进入服务器管理。");
-    toggle(g,"general/showLatency","显示网络延时状态","在各分屏显示独立 TCP 探测 RTT，每 10 秒刷新。");
+    toggle(g,"general/openTerminal","启动时打开本地终端","默认启动一个真实本地连接，不恢复远程标签；已保存的服务器仍可手动打开。关闭后启动进入管理页。");
+    toggle(g,"general/showLatency","显示网络延时状态","在左侧信息栏显示 TCP 探测 RTT，每个顶部标签共用一个任务，每 10 秒刷新。本地终端不进行网络探测。");
     toggle(g,"general/serverStatus","显示服务器状态","启用当前服务器 CPU、内存、磁盘及网络采样。");
     toggle(g,"general/confirmClose","关闭时提醒","退出应用时提醒断开连接和文件传输。");
     choice(g,"general/closeBehavior","关闭时行为",{"退出","隐藏窗口"},{"quit","hide"},"隐藏窗口会保持连接，可通过 Dock 或任务栏恢复。");
     toggle(g,"general/rdpImmersive","远程桌面自动全屏","新建 RDP 连接使用全屏模式；已启动的客户端不受影响。");
     auto *cloud=new SettingsSwitch; cloud->setEnabled(false); card(g,"同步本地配置到云端","当前版本未接入云账号服务。可在“关于我们”中导出和导入本地设置。",cloud);
-    g=section(p,"终端设置"); auto *renderer=new QComboBox; renderer->addItem("原生 QPainter"); renderer->setEnabled(false); card(g,"渲染模式","当前终端采用原生绘制，支持 ANSI、宽字符与输入法。",renderer);
+    g=section(p,"终端设置"); auto *renderer=new QLabel("原生 QPainter"); renderer->setObjectName("settingsRendererStatus"); card(g,"当前渲染引擎","当前仅提供原生绘制，支持 ANSI、宽字符与输入法；这是一项状态说明，不是可切换的渲染选项。",renderer);
     toggle(g,"terminal/copyOnSelect","选中时复制","将终端中选中的文本自动复制到剪贴板。");
     choice(g,"terminal/rightClick","鼠标右键行为",{"弹出右键菜单","直接粘贴"},{"menu","paste"});
     toggle(g,"terminal/bracketedPaste","启用括号粘贴","仅在远程 Shell 已声明支持时使用括号粘贴。");
@@ -133,10 +158,10 @@ void SettingsPage::buildGeneral()
     choice(g,"terminal/completionAccept","选中补全项",{"Tab","Enter"},{"Tab","Enter"},"仅作用于底部命令输入框，不拦截远程 Shell 的快捷键。");
     choice(g,"terminal/completionCycle","切换补全项",{"↓ / ↑","Ctrl+N / Ctrl+P"},{"arrows","ctrl"});
     toggle(g,"terminal/completionWrap","启用循环切换补全项","到达最后一个建议时回到第一个。");
-    number(g,"terminal/idleMinutes","空闲连接保持时间（分钟）",15,720,"新连接在没有键盘输入的指定时间后断开；运行 Agent 的独立会话不自动关闭。");
+    number(g,"terminal/idleMinutes","无键盘输入时断开连接（分钟）",15,720,"新连接在没有键盘输入的指定时间后断开；不是 TCP 保活间隔。运行 Agent 的独立会话不自动关闭。");
     number(g,"terminal/scrollback","历史行数（ScrollBack）",1,10000,"降低上限会移除超出上限的历史行。");
     toggle(g,"terminal/sessionLog","记录详细会话日志","记录收到的终端输出，可能含敏感内容。默认关闭；日志保存在应用数据目录/session-logs。");
-    choice(g,"terminal/shell","新建 Shell 连接类型",{"服务器默认","zsh","bash","sh","fish"},{"default","zsh","bash","sh","fish"},"远端必须已安装所选 Shell；作用于新连接。");
+    choice(g,"terminal/shell","新建 Shell 类型",{"系统默认","zsh","bash","sh","fish"},{"default","zsh","bash","sh","fish"},"应用于新建的本地终端与 SSH 连接，目标系统必须已安装所选 Shell。Windows 本地默认使用 PowerShell；不自动安装或替换系统默认 Shell。");
     choice(g,"terminal/wheelBehavior","交互模式下鼠标滚轮行为",{"上下键","滚动页面"},{"arrows","scroll"},"远端启用鼠标报告时，优先遵循远端程序的鼠标协议。");
     toggle(g,"terminal/autoEnglishInput","终端自动切换英文输入","macOS 聚焦终端时切换英文，离开后恢复输入法。");
     g=section(p,"文件管理设置");
@@ -151,12 +176,30 @@ void SettingsPage::buildAppearance()
     auto *preview=new TerminalView; preview->setObjectName("settingsTerminalPreview"); preview->setFixedHeight(155); preview->feedText("\x1b[32muser@noxshell\x1b[0m:~$ ls\r\n\x1b[34mDocuments  Downloads\x1b[0m\r\nINFO  Terminal theme preview\r\n"); preview->setEnabled(false); p->insertWidget(p->count()-1,preview);
     g=section(p,"字体与光标"); auto *font=new QFontComboBox; font->setObjectName("setting_terminal_fontFamily"); font->setFontFilters(QFontComboBox::MonospacedFonts); font->setCurrentFont(QFont(AppSettings::value("terminal/fontFamily").toString().isEmpty()?TerminalView::defaultAppearance().fontFamily:AppSettings::value("terminal/fontFamily").toString())); card(g,"字体","等宽字体可保证终端网格对齐。",font); connect(font,&QFontComboBox::currentFontChanged,this,[](const QFont &f){AppSettings::instance()->setValue("terminal/fontFamily",f.family());});
     choice(g,"terminal/fontWeight","字重",{"Regular","Medium","Bold"},{"400","500","700"}); number(g,"terminal/fontSize","字号",8,32);
+    watchSetting(font, "terminal/fontFamily", [font] {const auto family=AppSettings::value("terminal/fontFamily").toString();font->setCurrentFont(QFont(family.isEmpty()?TerminalView::defaultAppearance().fontFamily:family));});
     auto *spacing=new QDoubleSpinBox; spacing->setObjectName("setting_terminal_lineSpacing"); spacing->setRange(1,2); spacing->setSingleStep(.05); spacing->setDecimals(2); spacing->setValue(AppSettings::value("terminal/lineSpacing").toDouble()); card(g,"行间距",{},spacing); connect(spacing,&QDoubleSpinBox::valueChanged,this,[](double d){AppSettings::instance()->setValue("terminal/lineSpacing",d);});
     choice(g,"terminal/cursorShape","光标形状",{"遵循 Shell","方块","竖线","下划线"},{"shell","block","beam","underline"}); toggle(g,"terminal/cursorBlink","光标闪烁","聚焦终端时闪烁光标。");
-    g=section(p,"背景"); auto *upload=new QPushButton("上传图片…"); card(g,"终端背景图片","图片从本地读取。不会上传到服务器。",upload); connect(upload,&QPushButton::clicked,this,[this]{const auto path=QFileDialog::getOpenFileName(this,"选择背景图片",{},"图片 (*.png *.jpg *.jpeg *.webp *.bmp)"); if(!path.isEmpty()) AppSettings::instance()->setValue("terminal/backgroundImage",path);});
+    watchSetting(spacing,"terminal/lineSpacing",[spacing]{spacing->setValue(AppSettings::value("terminal/lineSpacing").toDouble());});
+    g=section(p,"背景"); auto *upload=new QPushButton("选择图片…");upload->setObjectName("selectTerminalBackground");
+    card(g,"终端背景图片","仅在本机读取，不上传。最大 16 MiB／1600 万像素，大图缩放后在分屏间共享缓存。",upload);
+    connect(upload,&QPushButton::clicked,this,[this]{
+        const auto path=QFileDialog::getOpenFileName(this,"选择背景图片",{},"图片 (*.png *.jpg *.jpeg *.webp *.bmp)");if(path.isEmpty())return;
+        QString error;TerminalView::readBackgroundImage(path,&error);
+        if(!error.isEmpty()){QMessageBox::warning(this,"背景图片不可用",error);return;}
+        AppSettings::instance()->setValue("terminal/backgroundImage",path);
+    });
+    auto *backgroundState=new QLabel;backgroundState->setObjectName("terminalBackgroundStatus");backgroundState->setWordWrap(true);
+    backgroundState->setTextFormat(Qt::PlainText);card(g,"当前背景",{},backgroundState);
+    const auto refreshBackground=[backgroundState]{
+        const auto path=AppSettings::value("terminal/backgroundImage").toString();QString error;
+        TerminalView::readBackgroundImage(path,&error);
+        backgroundState->setText(path.isEmpty()?QStringLiteral("纯色背景"):!error.isEmpty()?error:QFileInfo(path).fileName());
+        backgroundState->setToolTip(path);
+    };refreshBackground();watchSetting(backgroundState,"terminal/backgroundImage",refreshBackground);
     auto *clear=new QPushButton("无背景"); card(g,"移除背景","恢复纯色终端背景。",clear); connect(clear,&QPushButton::clicked,this,[]{AppSettings::instance()->setValue("terminal/backgroundImage",QString{});});
     auto *opacity=new QSlider(Qt::Horizontal); opacity->setObjectName("setting_terminal_backgroundOpacity"); opacity->setRange(0,100); opacity->setValue(AppSettings::value("terminal/backgroundOpacity").toInt()); card(g,"图片不透明度","0% 为纯色背景，100% 完整展示图片。",opacity); connect(opacity,&QSlider::valueChanged,this,[](int n){AppSettings::instance()->setValue("terminal/backgroundOpacity",n);});
     choice(g,"terminal/backgroundFit","适配方式",{"填充","适应","拉伸","平铺"},{"cover","contain","stretch","tile"});
+    watchSetting(opacity,"terminal/backgroundOpacity",[opacity]{opacity->setValue(AppSettings::value("terminal/backgroundOpacity").toInt());});
 }
 void SettingsPage::buildShortcuts()
 {
@@ -169,17 +212,15 @@ void SettingsPage::buildShortcuts()
     const QList<QStringList> actions{{"splitVertical","左右分屏",split},{"splitHorizontal","上下分屏",horizontal},{"files","显示 / 隐藏文件管理","Ctrl+Shift+F"},{"agent","Shell / Agent","Ctrl+Shift+A"},{"settings","打开设置","Ctrl+,"}};
     for(const auto &a:actions) {
         auto *edit=new QKeySequenceEdit;const auto key="shortcuts/"+a[0];
-        edit->setObjectName(id(key));edit->setKeySequence(QKeySequence(QSettings().value(key,a[2]).toString()));
+        edit->setObjectName(id(key));edit->setKeySequence(QKeySequence(AppSettings::value(key).toString()));
         auto *frame=card(g,a[1],{},edit);auto *note=new QLabel;note->setWordWrap(true);note->setProperty("settingsHint",true);frame->layout()->addWidget(note);
-        connect(edit,&QKeySequenceEdit::editingFinished,this,[edit,key,note,actions]{
+        connect(edit,&QKeySequenceEdit::editingFinished,this,[edit,key,note]{
             const auto seq=edit->keySequence();
-            if(seq.isEmpty()||seq.count()>1){note->setText("请使用单组快捷键。");return;}
-            for(const auto &action:actions) {
-                const auto other="shortcuts/"+action[0];
-                if(other!=key&&QKeySequence(QSettings().value(other,action[2]).toString())==seq){note->setText("该快捷键已被“"+action[1]+"”使用。");return;}
-            }
+            const auto error=AppSettings::shortcutError(key,seq.toString(QKeySequence::PortableText));
+            if(!error.isEmpty()){note->setText(error);const QSignalBlocker blocker(edit);edit->setKeySequence(QKeySequence(AppSettings::value(key).toString()));return;}
             note->clear();AppSettings::instance()->setValue(key,seq.toString(QKeySequence::PortableText));
         });
+        watchSetting(edit,key,[edit,key,note]{edit->setKeySequence(QKeySequence(AppSettings::value(key).toString()));note->clear();});
     }
     connect(button("恢复默认快捷键",p),&QPushButton::clicked,this,[this,actions]{
         for(const auto &a:actions){QSettings().remove("shortcuts/"+a[0]);if(auto *edit=findChild<QKeySequenceEdit*>(id("shortcuts/"+a[0])))edit->setKeySequence(QKeySequence(a[2]));}
@@ -232,7 +273,20 @@ void SettingsPage::buildHighlight()
     for(const auto &r:rules)if(!r.custom)add(g,r);
     connect(button("预设规则一键全关",p),&QPushButton::clicked,this,[this]{auto rules=AppSettings::highlightRules();for(auto &r:rules)if(!r.custom)r.enabled=false;AppSettings::saveHighlightRules(rules);for(auto *c:findChildren<QCheckBox*>())if(c->objectName().startsWith("highlight_"))for(const auto &r:rules)if(c->objectName()=="highlight_"+r.id)c->setChecked(r.enabled);});
     auto *custom=section(p,"自定义规则");for(const auto &r:rules)if(r.custom)add(custom,r);
-    connect(button("添加规则",p),&QPushButton::clicked,this,[this,custom,add]{bool ok=false;const auto name=QInputDialog::getText(this,"添加高亮规则","规则名称",QLineEdit::Normal,{},&ok);if(!ok||name.trimmed().isEmpty()||name.size()>80)return;const auto pattern=QInputDialog::getText(this,"正则表达式","匹配表达式（PCRE2）",QLineEdit::Normal,{},&ok);if(!ok)return;QRegularExpression regex(pattern);if(pattern.isEmpty()||pattern.size()>512||!regex.isValid()){QMessageBox::warning(this,"无效规则","表达式无效或过长："+regex.errorString());return;}const auto color=QColorDialog::getColor(QColor("#4EA5F6"),this,"高亮颜色");if(!color.isValid())return;HighlightRule r{QUuid::createUuid().toString(QUuid::WithoutBraces),name,pattern,color,true,true};auto all=AppSettings::highlightRules();all.append(r);AppSettings::saveHighlightRules(all);add(custom,r);});
+    auto *addRule=button("添加规则",p);addRule->setObjectName("addHighlightRule");
+    connect(addRule,&QPushButton::clicked,this,[this,custom,add]{
+        if(AppSettings::highlightRules().size()>=64){QMessageBox::warning(this,"规则数量已达上限","最多保存 64 条规则，请先删除不需要的自定义规则。");return;}
+        bool ok=false;const auto name=QInputDialog::getText(this,"添加高亮规则","规则名称",QLineEdit::Normal,{},&ok);
+        if(!ok||name.trimmed().isEmpty()||name.size()>80)return;
+        const auto pattern=QInputDialog::getText(this,"正则表达式","匹配表达式（PCRE2）",QLineEdit::Normal,{},&ok);if(!ok)return;
+        QRegularExpression regex(pattern);
+        if(pattern.isEmpty()||pattern.size()>512||!regex.isValid()){QMessageBox::warning(this,"无效规则","表达式无效或过长："+regex.errorString());return;}
+        const auto color=QColorDialog::getColor(QColor("#4EA5F6"),this,"高亮颜色");if(!color.isValid())return;
+        HighlightRule rule{QUuid::createUuid().toString(QUuid::WithoutBraces),name.trimmed(),pattern,color,true,true};
+        auto all=AppSettings::highlightRules();
+        if(all.size()>=64){QMessageBox::warning(this,"规则数量已达上限","未添加新规则，请先删除不需要的规则。");return;}
+        all.append(rule);AppSettings::saveHighlightRules(all);add(custom,rule);
+    });
     connect(button("自定义规则一键全开",p),&QPushButton::clicked,this,[this]{auto rules=AppSettings::highlightRules();for(auto &r:rules)if(r.custom)r.enabled=true;AppSettings::saveHighlightRules(rules);for(auto *c:findChildren<QCheckBox*>())for(const auto &r:rules)if(r.custom&&c->objectName()=="highlight_"+r.id)c->setChecked(true);});
 }
 void SettingsPage::buildProxy()
@@ -243,6 +297,16 @@ void SettingsPage::buildProxy()
     auto *host=new QLineEdit(AppSettings::value("proxy/host").toString());host->setObjectName("proxyHost");card(g,"代理地址",{},host);auto *port=new QSpinBox;port->setObjectName("proxyPort");port->setRange(1,65535);port->setValue(AppSettings::value("proxy/port").toInt());card(g,"端口",{},port);
     auto *user=new QLineEdit(AppSettings::value("proxy/user").toString());user->setObjectName("proxyUser");card(g,"用户名（可选）",{},user);auto *password=new QLineEdit;password->setObjectName("proxyPassword");password->setEchoMode(QLineEdit::Password);password->setPlaceholderText("留空保留已有密码");card(g,"密码（可选）","密码保存在本机加密凭据库。",password);
     const auto enable=[mode,type,host,port,user,password]{for(QWidget *w:QList<QWidget*>{type,host,port,user,password})w->setEnabled(mode->currentData()=="manual");};connect(mode,&QComboBox::currentIndexChanged,this,enable);enable();
+    const auto passwordHint=[password]{password->setPlaceholderText(AppSettings::value("proxy/credentialRef").toString().isEmpty()?QStringLiteral("未保存密码，可留空"):QStringLiteral("已保存密码，留空保持"));};
+    passwordHint();watchSetting(password,"proxy/credentialRef",passwordHint);
+    connect(AppSettings::instance(), &AppSettings::changed, this, [mode,type,host,port,user,password,enable](const QString &key) {
+        if (!key.isEmpty()) return; // A complete import/reset, not an in-progress Save.
+        const QSignalBlocker modeBlock(mode),typeBlock(type),hostBlock(host),portBlock(port),userBlock(user);
+        mode->setCurrentIndex(qMax(0,mode->findData(AppSettings::value("proxy/mode"))));
+        type->setCurrentIndex(qMax(0,type->findData(AppSettings::value("proxy/type"))));
+        host->setText(AppSettings::value("proxy/host").toString()); port->setValue(AppSettings::value("proxy/port").toInt());
+        user->setText(AppSettings::value("proxy/user").toString());password->clear();enable();
+    });
     auto *state=new QLabel;p->insertWidget(p->count()-1,state);auto *save=button("保存",p);save->setObjectName("saveProxySettings");connect(save,&QPushButton::clicked,this,[this,mode,type,host,port,user,password,state]{if(mode->currentData()=="manual"&&(host->text().trimmed().isEmpty()||host->text().contains(QRegularExpression("[\\s/\\r\\n]")))){state->setText("请输入有效代理地址（不含协议或路径）。");return;}if(!password->text().isEmpty()){if(!m_credentials||!m_credentials->save("noxshell.proxy",{password->text(),{}})){state->setText("代理密码保存失败。");return;}AppSettings::instance()->setValue("proxy/credentialRef","noxshell.proxy");password->clear();}for(const auto &pair:QList<QPair<QString,QVariant>>{{"proxy/mode",mode->currentData()},{"proxy/type",type->currentData()},{"proxy/host",host->text().trimmed()},{"proxy/port",port->value()},{"proxy/user",user->text()}})AppSettings::instance()->setValue(pair.first,pair.second);state->setText("已保存。新连接生效；已建立的连接请重连。");});
     auto *forget=button("删除已保存的代理密码",p);forget->setObjectName("deleteProxyPassword");connect(forget,&QPushButton::clicked,this,[this,state]{const auto ref=AppSettings::value("proxy/credentialRef").toString();if(ref.isEmpty()){state->setText("未保存代理密码。");return;}if(m_credentials&&m_credentials->remove(ref)){AppSettings::instance()->setValue("proxy/credentialRef",QString{});state->setText("代理密码已删除。");}else state->setText("代理密码删除失败。");});
 }
@@ -255,8 +319,23 @@ void SettingsPage::buildAbout()
     card(g,"版本","开发构建",nullptr);
 #endif
     card(g,"运行环境",QStringLiteral("Qt %1 · %2").arg(qVersion(),QSysInfo::prettyProductName()),nullptr);
-    connect(button("导出本地设置…",p),&QPushButton::clicked,this,[this]{const auto path=QFileDialog::getSaveFileName(this,"导出设置","noxshell-settings.json","JSON (*.json)");if(path.isEmpty())return;QJsonObject values;QSettings settings;for(const auto &key:settings.allKeys())if((AppSettings::defaults().contains(key)||key=="terminal/fontFamily"||key.startsWith("shortcuts/")||key=="highlight/rules")&&!key.endsWith("credentialRef"))values[key]=QJsonValue::fromVariant(settings.value(key));QFile f(path);if(!f.open(QIODevice::WriteOnly)||f.write(QJsonDocument(QJsonObject{{"format","noxshell-settings-v1"},{"settings",values}}).toJson())<0)QMessageBox::warning(this,"导出失败",f.errorString());});
-    connect(button("导入本地设置…",p),&QPushButton::clicked,this,[this]{const auto path=QFileDialog::getOpenFileName(this,"导入设置",{},"JSON (*.json)");if(path.isEmpty())return;QFile f(path);if(!f.open(QIODevice::ReadOnly)||f.size()>1024*1024)return;const auto root=QJsonDocument::fromJson(f.readAll()).object();if(root["format"]!="noxshell-settings-v1"){QMessageBox::warning(this,"导入失败","文件格式不正确。");return;}const auto settings=root["settings"].toObject();for(auto it=settings.begin();it!=settings.end();++it)if((AppSettings::defaults().contains(it.key())||it.key()=="terminal/fontFamily"||it.key().startsWith("shortcuts/")||it.key()=="highlight/rules")&&!it.key().endsWith("credentialRef"))AppSettings::instance()->setValue(it.key(),it.value().toVariant());emit themeModeRequested(AppSettings::value("ui/themeMode").toString());QMessageBox::information(this,"导入完成","设置已应用，重新打开设置页以刷新控件。服务器与密钥不包含在此文件中。");});
+    auto *exportButton=button("导出本地设置…",p);exportButton->setObjectName("exportLocalSettings");
+    connect(exportButton,&QPushButton::clicked,this,[this]{
+        const auto path=QFileDialog::getSaveFileName(this,"导出设置","noxshell-settings.json","JSON (*.json)");if(path.isEmpty())return;
+        const auto data=AppSettings::exportSettings();
+        QSaveFile file(path);file.setDirectWriteFallback(false);
+        if(!file.open(QIODevice::WriteOnly)||!file.setPermissions(QFile::ReadOwner|QFile::WriteOwner)
+            ||file.write(data)!=data.size()||!file.commit())QMessageBox::warning(this,"导出失败",file.errorString());
+    });
+    auto *importButton=button("导入本地设置…",p);importButton->setObjectName("importLocalSettings");
+    connect(importButton,&QPushButton::clicked,this,[this]{
+        const auto path=QFileDialog::getOpenFileName(this,"导入设置",{},"JSON (*.json)");if(path.isEmpty())return;
+        QFile file(path);
+        if(!file.open(QIODevice::ReadOnly)){QMessageBox::warning(this,"导入失败",file.errorString());return;}
+        const auto error=AppSettings::importSettings(file.read(1024*1024+1));
+        if(!error.isEmpty()){QMessageBox::warning(this,"导入失败",error);return;}
+        QMessageBox::information(this,"导入完成","设置和当前页面已更新。连接参数在下次连接时应用；服务器、凭据和密钥不包含在此文件中。\n如代理目标或账号发生变化，原密码不会自动复用，请重新保存密码。");
+    });
 }
 void SettingsPage::changeEvent(QEvent *event){QWidget::changeEvent(event);if(event->type()==QEvent::PaletteChange)refreshStyle();}
 void SettingsPage::refreshStyle()

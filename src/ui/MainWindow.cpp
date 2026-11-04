@@ -24,12 +24,14 @@
 #include <QApplication>
 #include <QActionGroup>
 #include <QClipboard>
+#include <QComboBox>
 #include <QCloseEvent>
 #include <QDebug>
 #include <QEvent>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -67,61 +69,6 @@ QStringList monitorEndpoint(const ServerProfile &profile)
     return {profile.id,profile.host,QString::number(profile.port),profile.user,
         QString::number(static_cast<int>(profile.connectionMode))};
 }
-
-class HoverMenuToolButton final : public QToolButton {
-public:
-    using QToolButton::QToolButton;
-
-    void setupHoverMenu(QMenu *menu)
-    {
-        setMenu(menu);
-        // A hover menu must leave the button clickable, so show it without
-        // the mouse grab that QMenu::popup / QToolButton::showMenu normally use.
-        menu->setWindowFlags(Qt::ToolTip | Qt::FramelessWindowHint);
-        menu->setAttribute(Qt::WA_ShowWithoutActivating);
-        menu->installEventFilter(this);
-        connect(menu, &QMenu::triggered, menu, &QWidget::hide);
-        connect(this, &QToolButton::clicked, menu, &QWidget::hide);
-    }
-
-protected:
-    void enterEvent(QEnterEvent *event) override
-    {
-        QToolButton::enterEvent(event);
-        QTimer::singleShot(200, this, [this] {
-            if (underMouse() && !isDown() && menu() && !menu()->isVisible()) {
-                menu()->move(mapToGlobal(QPoint(0, height())));
-                menu()->show();
-            }
-        });
-    }
-
-    void leaveEvent(QEvent *event) override
-    {
-        QToolButton::leaveEvent(event);
-        scheduleHide();
-    }
-
-    bool eventFilter(QObject *watched, QEvent *event) override
-    {
-        if (watched == menu() && event->type() == QEvent::Leave) scheduleHide();
-        return QToolButton::eventFilter(watched, event);
-    }
-
-    void mousePressEvent(QMouseEvent *event) override
-    {
-        if (menu()) menu()->hide();
-        QToolButton::mousePressEvent(event);
-    }
-
-private:
-    void scheduleHide()
-    {
-        QTimer::singleShot(250, this, [this] {
-            if (menu() && !underMouse() && !menu()->underMouse()) menu()->hide();
-        });
-    }
-};
 
 class WindowControlsToolbar final : public QToolBar {
 public:
@@ -212,13 +159,20 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
     terminalAppearance.autoEnglishInput = settings.value(
         QStringLiteral("terminal/autoEnglishInput"), true).toBool();
     TerminalView::setDefaultAppearance(terminalAppearance);
-    auto *settingsShortcut = new QShortcut(this); settingsShortcut->setContext(Qt::WindowShortcut);
-    const auto updateSettingsKey = [settingsShortcut] {settingsShortcut->setKey(QKeySequence(QSettings().value("shortcuts/settings","Ctrl+,").toString()));};
+    auto *settingsShortcut = new QShortcut(this); settingsShortcut->setObjectName("openSettingsShortcut");settingsShortcut->setContext(Qt::WindowShortcut);
+    const auto updateSettingsKey = [settingsShortcut] {settingsShortcut->setKey(QKeySequence(AppSettings::value("shortcuts/settings").toString()));};
     connect(settingsShortcut,&QShortcut::activated,this,&MainWindow::showTerminalSettings);
     connect(AppSettings::instance(),&AppSettings::changed,this,[this,updateSettingsKey](const QString &key){
         updateSettingsKey();
-        if(key=="ui/themeMode")setThemeMode(themeModeFromSetting(AppSettings::value(key).toString()));
-        if (key.isEmpty() || key.startsWith("terminal/")) {
+        if(key.isEmpty() || key=="ui/themeMode")setThemeMode(themeModeFromSetting(AppSettings::value("ui/themeMode").toString()));
+        if ((key.isEmpty() || key == "general/serverStatus") && m_sampleStatus) {
+            m_sampleStatus->setText(AppSettings::value("general/serverStatus").toBool() ? QStringLiteral("采样已启用，等待新数据") : QStringLiteral("采样已关闭 · 保留最后一次数据"));
+            if (m_metricTimer) {
+                if (AppSettings::value("general/serverStatus").toBool()) m_metricTimer->start(); else m_metricTimer->stop();
+            }
+        }
+        if (key.isEmpty() || key == "terminal/fontFamily" || key == "terminal/fontSize"
+            || key == "terminal/fontWeight" || key == "terminal/lineSpacing" || key == "terminal/autoEnglishInput") {
             auto appearance = TerminalView::defaultAppearance();
             appearance.fontFamily=AppSettings::value("terminal/fontFamily").toString();
             appearance.pointSize=AppSettings::value("terminal/fontSize").toInt();
@@ -260,6 +214,8 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
         m_titlebarTabsHost->layout()->addWidget(tabs);
     }
 
+    connect(m_terminalWorkspace, &TerminalWorkspace::savedConnectionRequested, this, &MainWindow::openSavedConnection);
+
     if (m_monitorToggleButton) {
         connect(m_monitorToggleButton, &QToolButton::clicked, this, [this] {
             setMonitorVisible(m_monitorRail->isHidden());
@@ -274,9 +230,9 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
         QTimer::singleShot(0, this, [this] {
             const auto install = [this] {
                 return installMacTitleBarControls(this,
-                    [this] { addServer(); },
-                    [this] { showCredentialManager(); },
+                    [this] { openSavedConnection(); },
                     [this] { showServerManager(); },
+                    [this] { m_terminalWorkspace->openLocalTerminal(); },
                     [this] { setMonitorVisible(m_monitorRail->isHidden()); },
                     [this] { showTerminalSettings(); },
                     [this](int mode) { setThemeMode(static_cast<ThemeMode>(mode)); },
@@ -289,9 +245,9 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
             } else {
                 QTimer::singleShot(100, this, [this] {
                     const bool installed = installMacTitleBarControls(this,
-                        [this] { addServer(); },
-                        [this] { showCredentialManager(); },
+                        [this] { openSavedConnection(); },
                         [this] { showServerManager(); },
+                        [this] { m_terminalWorkspace->openLocalTerminal(); },
                         [this] { setMonitorVisible(m_monitorRail->isHidden()); },
                         [this] { showTerminalSettings(); },
                         [this](int mode) { setThemeMode(static_cast<ThemeMode>(mode)); },
@@ -359,10 +315,12 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
         }
     });
     m_metricTimer = new QTimer(this);
+    m_metricTimer->setObjectName(QStringLiteral("metricsPollTimer"));
     m_metricTimer->setTimerType(Qt::PreciseTimer);
     m_metricTimer->setInterval(1000);
     connect(m_metricTimer, &QTimer::timeout, this, &MainWindow::requestMetrics);
-    m_metricTimer->start();
+    if (AppSettings::value("general/serverStatus").toBool()) m_metricTimer->start();
+    else if (m_sampleStatus) m_sampleStatus->setText(QStringLiteral("采样已关闭 · 保留最后一次数据"));
 
     connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this,
         [this](Qt::ColorScheme) {
@@ -371,9 +329,11 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
             updateThemePresentation();
         });
 
-    QTimer::singleShot(0, this, [this] {
-        m_sidebar->selectFirstServer();
-    });
+}
+
+void MainWindow::initializeStartup(const ServerProfile &localOptions)
+{
+    if (m_terminalWorkspace) m_terminalWorkspace->initializeStartup(localOptions);
 }
 
 MainWindow::~MainWindow()
@@ -392,25 +352,6 @@ QToolBar *MainWindow::createWindowToolbar()
     toolbar->setFloatable(false);
     toolbar->setIconSize(QSize(20, 20));
     toolbar->setFixedHeight(36);
-
-    m_newConnectionButton = new HoverMenuToolButton;
-    m_newConnectionButton->setObjectName(QStringLiteral("newConnectionButton"));
-    m_newConnectionButton->setIcon(QIcon(QStringLiteral(":/assets/add.svg")));
-    m_newConnectionButton->setIconSize(QSize(18, 18));
-    m_newConnectionButton->setFixedSize(30, 28);
-    m_newConnectionButton->setToolTip(QStringLiteral("新建连接；停留以打开管理菜单"));
-    m_newConnectionButton->setAccessibleName(QStringLiteral("新建连接"));
-    m_newConnectionButton->setPopupMode(QToolButton::DelayedPopup);
-    auto *connectionMenu = new QMenu(m_newConnectionButton);
-    connectionMenu->setObjectName(QStringLiteral("connectionManagementMenu"));
-    auto *credentialAction = connectionMenu->addAction(QStringLiteral("凭据管理"));
-    credentialAction->setObjectName(QStringLiteral("credentialManagerAction"));
-    auto *serverAction = connectionMenu->addAction(QStringLiteral("服务器管理"));
-    serverAction->setObjectName(QStringLiteral("serverManagerAction"));
-    static_cast<HoverMenuToolButton *>(m_newConnectionButton)->setupHoverMenu(connectionMenu);
-    connect(m_newConnectionButton, &QToolButton::clicked, this, &MainWindow::addServer);
-    connect(credentialAction, &QAction::triggered, this, &MainWindow::showCredentialManager);
-    connect(serverAction, &QAction::triggered, this, &MainWindow::showServerManager);
 
     m_monitorToggleButton = new QToolButton;
     m_monitorToggleButton->setObjectName(QStringLiteral("monitorToggleButton"));
@@ -455,9 +396,6 @@ QToolBar *MainWindow::createWindowToolbar()
         setThemeMode(static_cast<ThemeMode>(action->data().toInt()));
     });
 
-    toolbar->addWidget(m_newConnectionButton);
-    toolbar->addWidget(m_monitorToggleButton);
-    toolbar->addWidget(m_settingsButton);
 
     m_titlebarTabsHost = new QWidget;
     m_titlebarTabsHost->setObjectName(QStringLiteral("titlebarTabsHost"));
@@ -466,7 +404,9 @@ QToolBar *MainWindow::createWindowToolbar()
     tabsLayout->setContentsMargins(0, 0, 0, 0);
     tabsLayout->setSpacing(0);
     toolbar->addWidget(m_titlebarTabsHost);
+    toolbar->addWidget(m_monitorToggleButton);
     toolbar->addWidget(m_themeModeButton);
+    toolbar->addWidget(m_settingsButton);
 
 #ifdef Q_OS_WIN
     const auto systemButton = [toolbar](const QString &text, const QString &name, const QString &toolTip) {
@@ -824,6 +764,7 @@ QWidget *MainWindow::createStatusBar()
     auto *layout = new QHBoxLayout(bar);
     layout->setContentsMargins(12, 0, 12, 0);
     auto *safe = new QLabel(QStringLiteral("● 已验证主机指纹"));
+    safe->setObjectName(QStringLiteral("connectionSafetyLabel"));
     safe->setStyleSheet(QStringLiteral("color:#008858;font-size:10px;"));
     m_sampleStatus = new QLabel(QStringLiteral("采样等待中    传输任务 0"));
     m_sampleStatus->setObjectName(QStringLiteral("mutedLabel"));
@@ -849,6 +790,8 @@ QWidget *MainWindow::createStatusBar()
 
 void MainWindow::selectServer(const ServerProfile &profile)
 {
+    if (auto *safe = findChild<QLabel *>(QStringLiteral("connectionSafetyLabel")))
+        safe->setText(profile.connectionMode == ConnectionMode::Local ? QStringLiteral("● 本地连接 · %1").arg(profile.os) : QStringLiteral("● 已验证主机指纹"));
     if (profile.id.isEmpty()) return;
     m_currentServer = profile;
     m_serverDeletionInFlight = false;
@@ -884,6 +827,7 @@ void MainWindow::cacheMonitorState()
 void MainWindow::activateMonitorSession(QWidget *tabPage, const ServerProfile &profile, SshSession *session)
 {
     if (profile.id.isEmpty() || !session || !tabPage) return;
+    if (profile.connectionMode == ConnectionMode::Local && m_monitorPage != tabPage) setMonitorVisible(true);
     if(m_monitorPage==tabPage && m_session==session){
         m_currentServer=profile;
         m_serverMeta->setText(profile.host);
@@ -1130,6 +1074,29 @@ bool MainWindow::persistProfile(ServerProfile &profile, bool preserveEmptySecret
     return true;
 }
 
+void MainWindow::openSavedConnection()
+{
+    const auto servers = m_sidebar->servers();
+    if (servers.isEmpty()) {
+        showServerManager();
+        return;
+    }
+    QStringList choices;
+    for (const auto &server : servers)
+        choices.append(QStringLiteral("%1  ·  %2:%3").arg(server.name, server.host).arg(server.port));
+    QInputDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("打开连接会话"));
+    dialog.setLabelText(QStringLiteral("选择已保存的服务器"));
+    dialog.setComboBoxItems(choices);
+    dialog.setComboBoxEditable(false);
+    dialog.setOkButtonText(QStringLiteral("连接"));
+    dialog.setCancelButtonText(QStringLiteral("取消"));
+    if (dialog.exec() != QDialog::Accepted) return;
+    const auto *picker = dialog.findChild<QComboBox *>();
+    const int index = picker ? picker->currentIndex() : -1;
+    if (index >= 0 && index < servers.size()) connectToServer(servers.at(index));
+}
+
 void MainWindow::addServer()
 {
     addServerInGroup(QString{});
@@ -1290,7 +1257,7 @@ bool MainWindow::confirmApplicationQuit()
 {
     if (!AppSettings::value("general/confirmClose").toBool()) return true;
     QMessageBox dialog(QMessageBox::Question, QStringLiteral("确认退出玄壳"),
-        QStringLiteral("退出将断开所有 SSH 会话，并停止进行中的传输。\n确认退出程序？"),
+        QStringLiteral("退出将断开所有 SSH 会话、停止进行中的传输，并结束本地终端及其进程组。\n确认退出程序？"),
         QMessageBox::Yes | QMessageBox::Cancel, this);
     dialog.setObjectName(QStringLiteral("applicationQuitConfirmation"));
     dialog.button(QMessageBox::Yes)->setText(QStringLiteral("退出程序"));
@@ -1338,7 +1305,9 @@ void MainWindow::displayMetrics(const MetricSample &sample)
         QStringLiteral("1m / %1 核 · 5m %2").arg(sample.cpuCoreCount).arg(sample.load5, 0, 'f', 2), loadProgress);
 
     if (m_sampleStatus) {
-        m_sampleStatus->setText(QStringLiteral("采样 %1    基础 %2 s · 进程 5 s · 本地磁盘 30 s")
+        m_sampleStatus->setText((AppSettings::value("general/serverStatus").toBool()
+            ? QStringLiteral("采样 %1    基础 %2 s · 进程 5 s · 本地磁盘 30 s")
+            : QStringLiteral("采样已关闭 · 最后数据 %1    基础 %2 s · 进程 5 s · 本地磁盘 30 s"))
             .arg(sample.capturedAt.toString(QStringLiteral("HH:mm:ss")))
             .arg(m_metricTimer->interval() / 1000));
     }

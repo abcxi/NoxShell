@@ -99,7 +99,8 @@ NSButton *titlebarButton(QWidget *window, const QString &identifier)
 NSPopover *connectionPopover(QWidget *window)
 {
     NSButton *button = titlebarButton(window, QStringLiteral("newConnectionButton"));
-    return button ? [button valueForKey:@"hoverPopover"] : nil;
+    return button && [button.target respondsToSelector:@selector(addPopover)]
+        ? [button.target valueForKey:@"addPopover"] : nil;
 }
 } // namespace
 
@@ -110,6 +111,21 @@ bool nativeProbeTitlebarClick(QWidget *window, const QString &identifier)
     if (!button) return false;
     [button performClick:nil];
     return true;
+}
+
+QString nativeProbeTitlebarControlTitle(QWidget *window, const QString &identifier)
+{
+    NSButton *button = titlebarButton(window, identifier);
+    if (!button) button = titlebarButton(connectionPopover(window).contentViewController.view, identifier.toNSString());
+    return button ? QString::fromNSString(button.title) : QString{};
+}
+
+bool nativeProbeTitlebarControlIsCompactIcon(QWidget *window, const QString &identifier)
+{
+    NSButton *button = titlebarButton(window, identifier);
+    return button && button.title.length == 0 && button.image && button.imagePosition == NSImageOnly
+        && button.frame.size.width <= 32 && button.frame.size.height <= 28
+        && button.toolTip.length > 0 && button.accessibilityLabel.length > 0;
 }
 
 bool nativeProbeTitlebarSelect(QWidget *window, int index, int mode)
@@ -133,17 +149,6 @@ bool nativeProbeTitlebarTabMenu(QWidget *window, int index, const QString &actio
     NSMenuItem *item = [menu itemAtIndex:position];
     if (!item.enabled) return false;
     return [NSApp sendAction:item.action to:item.target from:item];
-}
-
-bool nativeProbeTitlebarHover(QWidget *window)
-{
-    NSButton *button = titlebarButton(window, QStringLiteral("newConnectionButton"));
-    if (!button) return false;
-    [NSApp activateIgnoringOtherApps:YES];
-    [button.window makeKeyAndOrderFront:nil];
-    [button mouseEntered:[NSEvent enterExitEventWithType:NSEventTypeMouseEntered location:NSZeroPoint
-        modifierFlags:0 timestamp:0 windowNumber:button.window.windowNumber context:nil eventNumber:0 trackingNumber:0 userData:nullptr]];
-    return true;
 }
 
 bool nativeProbeSelectTheme(QWidget *window, int mode)

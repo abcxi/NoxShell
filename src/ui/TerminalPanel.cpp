@@ -41,19 +41,39 @@ protected:
             if(tab && (key->key()==Qt::Key_Return || key->key()==Qt::Key_Enter)) {
                 popup()->hide();return false;
             }
-            if(tab && key->key()==Qt::Key_Tab) {
-                if(!popup()->currentIndex().isValid())popup()->setCurrentIndex(completionModel()->index(0,0));
-                QKeyEvent accept(QEvent::KeyPress,Qt::Key_Return,Qt::NoModifier);
-                return QCompleter::eventFilter(object,&accept);
+            if((tab && key->key()==Qt::Key_Tab) || (!tab && (key->key()==Qt::Key_Return || key->key()==Qt::Key_Enter))) {
+                // Do not forward a synthetic Return to QLineEdit: some Qt
+                // paths also emit returnPressed and execute the completion.
+                const auto index=popup()->currentIndex().isValid()?popup()->currentIndex():completionModel()->index(0,completionColumn());
+                if(auto *input=qobject_cast<QLineEdit*>(widget());input && index.isValid()) {
+                    input->setText(index.data(completionRole()).toString());input->setCursorPosition(input->text().size());
+                }
+                popup()->hide();key->accept();return true;
             }
             const bool ctrl=AppSettings::value("terminal/completionCycle")=="ctrl";
-            if(ctrl && key->modifiers()==Qt::ControlModifier && (key->key()==Qt::Key_N || key->key()==Qt::Key_P)) {
-                QKeyEvent cycle(QEvent::KeyPress,key->key()==Qt::Key_N?Qt::Key_Down:Qt::Key_Up,Qt::NoModifier);
-                return QCompleter::eventFilter(object,&cycle);
+#ifdef Q_OS_MACOS
+            constexpr auto controlModifier=Qt::MetaModifier;
+#else
+            constexpr auto controlModifier=Qt::ControlModifier;
+#endif
+            if(ctrl && key->modifiers()==controlModifier && (key->key()==Qt::Key_N || key->key()==Qt::Key_P)) {
+                cycle(key->key()==Qt::Key_N?1:-1);return true;
             }
             if(ctrl && (key->key()==Qt::Key_Up || key->key()==Qt::Key_Down))return true;
+            if(!ctrl && key->modifiers()==Qt::NoModifier && (key->key()==Qt::Key_Up || key->key()==Qt::Key_Down)) {
+                cycle(key->key()==Qt::Key_Down?1:-1);return true;
+            }
         }
         return QCompleter::eventFilter(object,event);
+    }
+private:
+    void cycle(int delta)
+    {
+        const int count=completionModel()->rowCount();if(count<=0)return;
+        int row=popup()->currentIndex().row();
+        row=row<0?(delta>0?0:count-1):row+delta;
+        if(wrapAround())row=(row+count)%count;else row=qBound(0,row,count-1);
+        setCurrentRow(row);popup()->setCurrentIndex(completionModel()->index(row,completionColumn()));
     }
 };
 bool isConnectionProgress(const QString &message)
@@ -202,7 +222,8 @@ TerminalPanel::TerminalPanel(SshSession *session, ServerRepository *repository, 
     m_completer->setCaseSensitivity(Qt::CaseInsensitive);
     m_completer->setMaxVisibleItems(8);
     connect(AppSettings::instance(),&AppSettings::changed,this,[this](const QString &key){
-        if(key.startsWith("terminal/"))refreshCompletions();
+        if(key.isEmpty() || key=="terminal/autoComplete" || key=="terminal/prediction"
+            || key.startsWith("terminal/completion"))refreshCompletions();
     });
     refreshCompletions();
     m_historyButton = new QToolButton;
@@ -374,7 +395,14 @@ void TerminalPanel::connectToServer(const ServerProfile &profile)
         return;
     }
     setServer(profile);
-    showConnectionLoading(QStringLiteral("正在连接 %1@%2:%3…").arg(profile.user, profile.host).arg(profile.port));
+    showConnectionLoading(profile.connectionMode == ConnectionMode::Local ? QStringLiteral("正在启动本地连接…")
+        : QStringLiteral("正在连接 %1@%2:%3…").arg(profile.user, profile.host).arg(profile.port));
+    if (profile.connectionMode == ConnectionMode::Local) {
+        QList<QWidget *> ancestors;
+        for (auto *widget = static_cast<QWidget *>(m_output); widget; widget = widget->parentWidget()) ancestors.prepend(widget);
+        for (auto *widget : ancestors) if (widget->layout()) widget->layout()->activate();
+        m_session->resizeTerminal(m_output->columns(), m_output->rows(), m_output->width(), m_output->height());
+    }
     m_session->connectTo(profile);
 }
 
@@ -481,6 +509,7 @@ void TerminalPanel::refreshCompletions()
     m_completionModel->setStringList(commands);
     m_completer->setWrapAround(AppSettings::value("terminal/completionWrap").toBool());
     m_input->setCompleter(AppSettings::value("terminal/autoComplete").toBool()?m_completer:nullptr);
+    if (!m_input->completer()) m_completer->popup()->hide();
 }
 
 void TerminalPanel::appendOutput(const QString &text)

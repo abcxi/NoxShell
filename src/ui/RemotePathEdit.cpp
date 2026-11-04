@@ -1,4 +1,5 @@
 #include "RemotePathEdit.h"
+#include <QDir>
 
 #include <QFocusEvent>
 #include <QKeyEvent>
@@ -63,11 +64,13 @@ void RemotePathEdit::setPath(const QString &path)
     }
     m_segments.clear();
     auto names = m_path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    names.prepend(QStringLiteral("/"));
+    const bool drive = names.size() > 0 && names.first().endsWith(QLatin1Char(':')) && QDir::isAbsolutePath(m_path);
+    if (drive) names[0] += QLatin1Char('/');
+    else names.prepend(QStringLiteral("/"));
     QString destination;
     for (int i = 0; i < names.size(); ++i) {
-        destination = i == 0 ? QStringLiteral("/")
-            : (destination == QStringLiteral("/") ? destination : destination + QLatin1Char('/')) + names.at(i);
+        destination = i == 0 ? names.first()
+            : (destination.endsWith(QLatin1Char('/')) ? destination : destination + QLatin1Char('/')) + names.at(i);
         auto *button = makeButton(QStringLiteral("remotePathSegment"));
         button->setProperty("remotePath", destination);
         button->setProperty("segmentName", names.at(i));

@@ -41,6 +41,7 @@ public:
     explicit MainWindow(QString databasePath = {}, QWidget *parent = nullptr, CredentialStore *credentialStore = nullptr);
     ~MainWindow() override;
     bool confirmApplicationQuit();
+    void initializeStartup(const ServerProfile &localOptions = {});
     void setQuitInProgress(bool quitting) { m_quitInProgress = quitting; }
 
 protected:
@@ -59,6 +60,7 @@ private:
     void showTerminalSettings();
     void showCredentialManager();
     void showServerManager();
+    void openSavedConnection();
     void setThemeMode(ThemeMode mode, bool persist = true);
     void updateThemePresentation();
     void updateConnectionPresentation(const QString &serverId, bool connected, const QString &message);
@@ -92,7 +94,6 @@ private:
     ServerProfile m_pendingCredentialProfile;
     bool m_readingRdpCredentials{false};
     QToolButton *m_monitorToggleButton{};
-    QToolButton *m_newConnectionButton{};
     QWidget *m_titlebarTabsHost{};
     QToolButton *m_settingsButton{};
     QToolButton *m_themeModeButton{};

@@ -10,6 +10,10 @@
 #include <QPointer>
 #include <QPersistentModelIndex>
 #include <QStringList>
+#include <memory>
+
+class QDirIterator;
+class QProgressDialog;
 
 class QLabel;
 class QLineEdit;
@@ -69,6 +73,20 @@ private:
     void uploadFile();
     void uploadLocalFiles(const QStringList &localPaths, const QString &remoteDirectory);
     void uploadCheckedFiles(const QStringList &localPaths,const QString &destination,const RemoteFileEntries &entries);
+    void nextUploadDirectory();
+    bool handleUploadDirectory(const QString &path, const RemoteFileEntries &entries);
+    void scanUploadDirectory();
+    void stopDirectoryUpload(const QString &message = {});
+    QList<QPair<QString, QString>> m_uploadDirectories;
+    QPair<QString, QString> m_uploadDirectory;
+    RemoteFileEntries m_uploadEntries;
+    std::unique_ptr<QDirIterator> m_uploadIterator;
+    QPointer<QProgressDialog> m_uploadPreparation;
+    QString m_uploadCheckPath;
+    QString m_uploadOverwritePolicy;
+    int m_uploadPhase{}; // 1: parent listing, 2: mkdir, 3: contents listing, 4: local scan
+    int m_uploadVisited{};
+    quint64 m_uploadGeneration{};
     QHash<QString,QStringList> m_pendingUploads;
     void downloadSelected();
     void createFile();
@@ -136,6 +154,8 @@ private:
     int m_removeTotal{};
     int m_removeSucceeded{};
     QStringList m_removeFailures;
+    QPointer<QProgressDialog> m_removalDialog;
+    bool m_removeCanceled{};
     QString m_postRefreshStatus;
     QStringList m_sizeQueue;
     QString m_sizeActivePath;

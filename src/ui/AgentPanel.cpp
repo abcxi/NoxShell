@@ -187,7 +187,9 @@ bool AgentPanel::prepareBridge()
         QStringList overrides;
         for(const auto &line:config.trimmed().split('\n'))overrides<<"--config"<<line;
         m_cliArguments={"--no-alt-screen"};m_cliArguments+=overrides;
-        if(!writePrivate(base+"/AGENTS.md",kCodexWorkspaceInstructions.toUtf8()))return false;
+        auto instructions = kCodexWorkspaceInstructions;
+        if (m_shell->profile().connectionMode == ConnectionMode::Local) instructions += QStringLiteral("\n## 当前目标覆盖说明\n当前目标为本机，不是远程服务器。ssh_execute 是统一工具名，此连接会在本机执行经用户逐条确认的命令；明确说明本机影响，不得误称通过 SSH 远程执行。\n");
+        if(!writePrivate(base+"/AGENTS.md",instructions.toUtf8()))return false;
     }else if(name=="claude"){
         const auto config=QJsonDocument(QJsonObject{{"mcpServers",QJsonObject{{"noxshell",server}}}}).toJson(QJsonDocument::Compact);
         m_cliArguments={"--mcp-config",QString::fromUtf8(config)};
@@ -208,7 +210,7 @@ void AgentPanel::launch(bool resume)
 {
     if(m_running||m_reply)return;
     if(m_selector->currentData()=="ai")return;
-    if(!m_shell->isConnected()||m_shell->profile().connectionMode!=ConnectionMode::Ssh){setStatus("请先连接当前真实 SSH 服务器；演示连接不执行本机 Agent 的远程工具。");return;}
+    if(!m_shell->isConnected()||(m_shell->profile().connectionMode!=ConnectionMode::Ssh && m_shell->profile().connectionMode!=ConnectionMode::Local)){setStatus("请先连接当前真实 SSH 服务器或本地连接；演示连接不执行 Agent 工具。");return;}
     const auto cli=m_selector->currentData().toString();const auto executable=LocalAgentProcess::findCli(cli);
     if(resume&&(cli!="codex"||!m_hasRun))return;
     if(executable.isEmpty()){setStatus("未找到本机 "+m_selector->currentText()+" CLI 可执行文件，请检查安装位置或 PATH。尚未检查登录状态，未对服务器作任何安装操作。");return;}
@@ -248,10 +250,12 @@ void AgentPanel::handleBridgeRequest(QLocalSocket *socket)
         respond({{"error","服务器未连接、已有管理操作运行，或命令超过 8192 字节。"}});return;
     }
     m_confirmingBridge=true;socket->setProperty("agentRequestAccepted",true);m_bridgeClient=socket;
-    const auto profile=m_shell->profile();QDialog approval(this);approval.setWindowTitle("确认服务器命令");
+    const auto profile=m_shell->profile();QDialog approval(this);approval.setWindowTitle(profile.connectionMode == ConnectionMode::Local ? "确认本机命令" : "确认服务器命令");
     auto *approvalLayout=new QVBoxLayout(&approval);
-    auto *description=new QLabel(QStringLiteral("%1@%2:%3 将执行以下命令。请检查完整内容；命令在你确认后通过当前 SSH 连接运行。")
-        .arg(profile.user,profile.host).arg(profile.port),&approval);description->setWordWrap(true);approvalLayout->addWidget(description);
+    auto *description=new QLabel(profile.connectionMode == ConnectionMode::Local
+        ? QStringLiteral("以下命令将在你的本机执行（%1 · %2）。请检查完整内容；本机文件、应用和网络都可能受影响，只有确认后才执行。").arg(profile.user, profile.os)
+        : QStringLiteral("%1@%2:%3 将执行以下命令。请检查完整内容；命令在你确认后通过当前 SSH 连接运行。")
+        .arg(profile.user,profile.host).arg(profile.port),&approval);description->setTextFormat(Qt::PlainText);description->setWordWrap(true);approvalLayout->addWidget(description);
     auto *commandView=new QPlainTextEdit(&approval);commandView->setObjectName("agentCommandPreview");commandView->setReadOnly(true);commandView->setLineWrapMode(QPlainTextEdit::NoWrap);commandView->setPlainText(command);commandView->setMinimumSize(620,240);approvalLayout->addWidget(commandView,1);
     auto *buttons=new QDialogButtonBox(QDialogButtonBox::Yes|QDialogButtonBox::Cancel,&approval);
     buttons->button(QDialogButtonBox::Yes)->setText("执行命令");buttons->button(QDialogButtonBox::Yes)->setDefault(false);

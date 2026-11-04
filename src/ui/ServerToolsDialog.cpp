@@ -148,7 +148,7 @@ void ServerToolsDialog::showPage(int page)
 }
 void ServerToolsDialog::controls()
 {
-    const bool connected = m_session && m_session->isConnected() && m_session->profile().connectionMode == ConnectionMode::Ssh;
+    const bool connected = m_session && m_session->isConnected() && (m_session->profile().connectionMode == ConnectionMode::Ssh || m_session->profile().connectionMode == ConnectionMode::Local);
     const bool ready = connected && !m_request;
     m_auto->setEnabled(connected && !m_cancelRequested);
     m_refresh->setEnabled(ready); m_speed->setEnabled(ready && !m_source->currentData(Qt::UserRole + 1).toBool());

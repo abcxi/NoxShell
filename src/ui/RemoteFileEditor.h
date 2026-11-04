@@ -28,6 +28,11 @@ public:
 
     void openFile(const QString &remotePath);
     [[nodiscard]] QString remotePath() const;
+    void setExpanded(bool expanded);
+
+signals:
+    void expansionRequested(bool expanded);
+    void closing();
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -63,6 +68,7 @@ private:
     SshSession *m_session{};
     QString m_serverName;
     QTabBar *m_tabs{};
+    QToolButton *m_expandButton{};
     QStackedWidget *m_stack{};
     QLabel *m_pathDisplay{};
     QLabel *m_documentState{};

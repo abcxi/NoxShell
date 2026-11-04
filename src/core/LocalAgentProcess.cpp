@@ -7,6 +7,7 @@
 #include <QFile>
 #include <vector>
 #include <cstring>
+#include <thread>
 #ifndef Q_OS_WIN
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -76,11 +77,13 @@ QString LocalAgentProcess::findCli(const QString &name, const QStringList &paths
 }
 bool LocalAgentProcess::start(const QString &executable,const QStringList &arguments,const QString &directory)
 {
-    if(isRunning()){m_error="本机 Agent 已在运行";return false;}
+    if(isRunning() || m_stopping){m_error="本机进程已在运行或正在关闭";return false;}
+    ++m_generation;
     m_error.clear();m_pending.clear();
     if(!QFileInfo(executable).isExecutable()||!QFileInfo(directory).isDir()){m_error="本机 CLI 路径或工作目录无效";return false;}
     auto env=QProcessEnvironment::systemEnvironment();
     env.insert("PATH",searchPaths().join(QDir::listSeparator()));env.insert("TERM","xterm-256color");env.insert("COLORTERM","truecolor");
+    env.insert("COLUMNS",QString::number(m_columns));env.insert("LINES",QString::number(m_rows));
 #ifdef Q_OS_WIN
     // Qt pipes are a streaming fallback on Windows; do not claim PTY support.
     m_process=new QProcess(this);m_process->setProcessEnvironment(env);m_process->setWorkingDirectory(directory);
@@ -121,10 +124,17 @@ void LocalAgentProcess::drain()
 void LocalAgentProcess::poll()
 {
 #ifndef Q_OS_WIN
+    const auto pid = m_pid; const auto generation = m_generation;
+    if (pid <= 0) return;
     drain();
+    if (generation != m_generation || m_pid != pid) return;
     if(!m_pending.isEmpty()){const auto sent=::write(m_descriptor,m_pending.constData(),qMin<qsizetype>(8192,m_pending.size()));if(sent>0)m_pending.remove(0,sent);}
-    int status=0;const auto result=waitpid(pid_t(m_pid),&status,WNOHANG);
-    if(result>0||(result<0&&errno==ECHILD)){drain();::close(m_descriptor);m_descriptor=-1;m_pid=0;m_timer->stop();m_pending.clear();emit finished(WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status));}
+    int status=0;const auto result=waitpid(pid_t(pid),&status,WNOHANG);
+    if(result>0||(result<0&&errno==ECHILD)){
+        m_pid=0;m_stopping=true;++m_generation;m_timer->stop();m_pending.clear();
+        drain();::close(m_descriptor);m_descriptor=-1;m_stopping=false;
+        emit finished(WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status));
+    }
 #endif
 }
 void LocalAgentProcess::write(const QByteArray &bytes)
@@ -150,8 +160,17 @@ void LocalAgentProcess::stop()
     m_process->kill();m_process->waitForFinished(1000);m_pid=0;
 #else
     const pid_t pid=pid_t(m_pid); // forkpty makes the child the session/process-group leader.
-    kill(-pid,SIGKILL);kill(pid,SIGKILL);int status=0;while(waitpid(pid,&status,0)<0&&errno==EINTR){}
-    drain();if(m_descriptor>=0)::close(m_descriptor);m_descriptor=-1;m_pid=0;m_timer->stop();m_pending.clear();emit finished(137);
+    m_pid=0;m_stopping=true;++m_generation;
+    m_timer->stop();m_pending.clear();
+    kill(-pid,SIGKILL);kill(pid,SIGKILL);
+    // Release the PTY before waiting: on macOS a child exiting during tty
+    // setup can otherwise wait for its master while the UI waits for the child.
+    drain();if(m_descriptor>=0)::close(m_descriptor);m_descriptor=-1;m_pid=0;
+    int status=0;pid_t result;
+    do {result=waitpid(pid,&status,WNOHANG);} while(result<0&&errno==EINTR);
+    if(result==0)std::thread([pid]{int childStatus=0;while(waitpid(pid,&childStatus,0)<0&&errno==EINTR){}}).detach();
+    m_stopping=false;
+    emit finished(137);
 #endif
 }
 }

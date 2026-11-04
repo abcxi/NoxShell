@@ -31,6 +31,7 @@ public:
     void cancelConnection();
     quint64 connectionGeneration() const;
     void setDesiredDirectorySizeRequest(quint64 requestId);
+    void setDesiredRemovalRequest(quint64 requestId) { m_desiredRemovalRequest.store(requestId); }
 
 public slots:
     void connectTo(const ServerProfile &profile, quint64 requestGeneration = 0);
@@ -126,6 +127,7 @@ private:
     std::atomic<quint64> m_connectionGeneration{1};
     quint64 m_activeConnectionGeneration{1};
     std::atomic<quint64> m_cancelTransferId{};
+    std::atomic<quint64> m_desiredRemovalRequest{};
     enum class SizePhase { Idle, Opening, Starting, Reading, SendingEof, Closing, Freeing };
     QTimer *m_sizeTimer{};
     _LIBSSH2_CHANNEL *m_sizeChannel{};

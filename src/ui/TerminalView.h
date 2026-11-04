@@ -46,6 +46,7 @@ public:
 
     static TerminalAppearance defaultAppearance();
     static void setDefaultAppearance(const TerminalAppearance &appearance);
+    static QPixmap readBackgroundImage(const QString &path, QString *error = nullptr);
     void setAppearance(const TerminalAppearance &appearance);
     [[nodiscard]] TerminalAppearance appearance() const { return m_appearance; }
     void setCustomHighlightsEnabled(bool enabled);

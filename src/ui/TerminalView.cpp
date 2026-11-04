@@ -16,6 +16,8 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QImage>
+#include <QImageReader>
+#include <QFileInfo>
 #include <QInputMethodEvent>
 #include <QInputMethod>
 #include <QScopedValueRollback>
@@ -302,7 +304,7 @@ void TerminalView::applyPreferences()
     m_paletteName=AppSettings::value("terminal/palette").toString();
     m_imageFit=AppSettings::value("terminal/backgroundFit").toString();
     m_imageOpacity=qBound(0,AppSettings::value("terminal/backgroundOpacity").toInt(),100);
-    m_backgroundImage=QPixmap(AppSettings::value("terminal/backgroundImage").toString());
+    m_backgroundImage=readBackgroundImage(AppSettings::value("terminal/backgroundImage").toString());
     m_highlightRules.clear();
     const auto rules=AppSettings::highlightRules();
     for(const auto &rule:rules) if(m_customHighlightsEnabled && rule.enabled && rule.color.isValid() && rule.pattern.size()<=512) {
@@ -312,6 +314,30 @@ void TerminalView::applyPreferences()
     m_commandPromptIndexDirty = true;
     if(m_scrollBar)updateScrollBar(false);
     update();
+}
+
+QPixmap TerminalView::readBackgroundImage(const QString &path, QString *error)
+{
+    if (error) error->clear();
+    if (path.isEmpty()) return {};
+    const auto fail = [error](const QString &text) -> QPixmap {if (error) *error=text; return {};};
+    const QFileInfo info(path);
+    if (!info.isFile() || !info.isReadable() || info.size() > 16*1024*1024)
+        return fail(QStringLiteral("图片不可读或超过 16 MiB，已使用纯色背景"));
+    static QString cachedIdentity;
+    static QPixmap cachedImage; // implicit sharing: no duplicate decode per pane
+    const auto identity = path + ':' + QString::number(info.size()) + ':' + QString::number(info.lastModified().toMSecsSinceEpoch());
+    if (identity == cachedIdentity && !cachedImage.isNull()) return cachedImage;
+    QImageReader reader(path);
+    const auto size = reader.size();
+    if (!reader.canRead() || size.width() <= 0 || size.height() <= 0 || size.width() > 8192 || size.height() > 8192
+        || qint64(size.width())*size.height() > 16000000)
+        return fail(QStringLiteral("图片格式无效或像素超过 1600 万，已使用纯色背景"));
+    if (size.width() > 4096 || size.height() > 4096) reader.setScaledSize(size.scaled(4096,4096,Qt::KeepAspectRatio));
+    const auto image = reader.read();
+    if (image.isNull()) return fail(QStringLiteral("无法解码图片，已使用纯色背景"));
+    cachedImage = QPixmap::fromImage(image); cachedIdentity = identity;
+    return cachedImage;
 }
 
 QPointF TerminalView::contentOrigin() const

@@ -490,7 +490,7 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
 {
     setObjectName(QStringLiteral("remoteFileEditor"));
     setAttribute(Qt::WA_DeleteOnClose);
-    setWindowTitle(QStringLiteral("%1 · 远端文件编辑").arg(m_serverName));
+    setWindowTitle(QStringLiteral("%1 · 文件编辑").arg(m_serverName));
     resize(1000, 720);
     setMinimumSize(300, 150);
 
@@ -540,7 +540,7 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
     m_wrapButton->setCheckable(true);
     m_saveButton = new QPushButton(QStringLiteral("保存"));
     m_saveButton->setObjectName(QStringLiteral("remoteFileEditorSave"));
-    m_saveButton->setToolTip(QStringLiteral("保存到远端服务器（Cmd/Ctrl+S）"));
+    m_saveButton->setToolTip(QStringLiteral("保存到当前连接（Cmd/Ctrl+S）"));
     m_saveButton->setAutoDefault(false);
     m_saveButton->setDefault(false);
     m_saveButton->setFixedHeight(28);
@@ -638,7 +638,19 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
 
     m_stack = new QStackedWidget;
     m_stack->setObjectName(QStringLiteral("remoteFileEditorStack"));
-    layout->addWidget(m_tabs);
+    auto *tabRow = new QHBoxLayout;
+    tabRow->setContentsMargins(0, 0, 4, 0); tabRow->setSpacing(2);
+    tabRow->addWidget(m_tabs, 1);
+    m_expandButton = new QToolButton;
+    m_expandButton->setObjectName(QStringLiteral("remoteFileEditorExpandButton"));
+    m_expandButton->setCheckable(true); m_expandButton->setAutoRaise(true);
+    m_expandButton->setFixedSize(26, 26); m_expandButton->setIconSize(QSize(16, 16));
+    setExpanded(false);
+    // Standalone test/tool windows have no enclosing pane to expand.
+    m_expandButton->setVisible(parent != nullptr);
+    connect(m_expandButton, &QToolButton::clicked, this, &RemoteFileEditor::expansionRequested);
+    tabRow->addWidget(m_expandButton);
+    layout->addLayout(tabRow);
     layout->addWidget(toolbar);
     layout->addWidget(m_findPanel);
     layout->addWidget(m_stack, 1);
@@ -715,7 +727,7 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
             if (!document || document->path != path) return;
             document->editor->document()->setModified(false);
             setDirty(document, false);
-            setBusy(document, false, QStringLiteral("%1 · 已保存到远端服务器").arg(path));
+            setBusy(document, false, QStringLiteral("%1 · 已保存到%2").arg(path, m_session->profile().connectionMode == ConnectionMode::Local ? QStringLiteral("本机") : QStringLiteral("远端服务器")));
             if (document->closeAfterSave) {
                 const int index = documentIndex(document);
                 if (index >= 0) removeDocument(index);
@@ -794,7 +806,7 @@ void RemoteFileEditor::openFile(const QString &remotePath)
     document->editor = new CodeEditor(remotePath);
     document->editor->setEnabled(false);
     document->status = new ElidedLabel;
-    document->status->setText(QStringLiteral("正在读取远端文件…"));
+    document->status->setText(QStringLiteral("正在读取文件…"));
     document->status->setObjectName(QStringLiteral("remoteFileEditorStatus"));
     auto *statusBar = new QFrame;
     statusBar->setObjectName(QStringLiteral("remoteFileEditorStatusBar"));
@@ -827,6 +839,12 @@ void RemoteFileEditor::openFile(const QString &remotePath)
     connect(document->autoSave,&QTimer::timeout,document->page,[this,document]{
         if(AppSettings::value("files/autoSave").toBool() && document->loaded && document->dirty
             && !document->busy && m_session->isConnected())saveDocument(document);
+    });
+    connect(AppSettings::instance(), &AppSettings::changed, document->page, [this, document](const QString &key) {
+        if (!key.isEmpty() && key != QStringLiteral("files/autoSave")) return;
+        document->autoSave->stop();
+        if (AppSettings::value("files/autoSave").toBool() && document->loaded && document->dirty
+            && !document->busy && m_session->isConnected()) document->autoSave->start();
     });
     connect(document->editor->document(), &QTextDocument::contentsChange, document->page,
         [this, document](int, int removed, int added) {
@@ -1096,7 +1114,7 @@ void RemoteFileEditor::beginLoad(Document *document)
         if (document) setBusy(document, false, QStringLiteral("%1 · SSH 会话未连接").arg(document->path));
         return;
     }
-    setBusy(document, true, QStringLiteral("%1 · 正在读取远端文件…").arg(document->path));
+    setBusy(document, true, QStringLiteral("%1 · 正在读取文件…").arg(document->path));
     document->readRequestId = m_session->readFile(document->path);
 }
 
@@ -1104,7 +1122,7 @@ void RemoteFileEditor::saveDocument(Document *document)
 {
     if (!document || !document->loaded || document->busy || !document->dirty
         || !m_session || !m_session->isConnected()) return;
-    setBusy(document, true, QStringLiteral("%1 · 正在原子保存到远端服务器…").arg(document->path));
+    setBusy(document, true, QStringLiteral("%1 · 正在原子保存到当前连接…").arg(document->path));
     document->writeRequestId = m_session->writeFile(document->path, document->editor->toPlainText().toUtf8(), true);
 }
 
@@ -1163,6 +1181,7 @@ void RemoteFileEditor::changeEvent(QEvent *event)
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange) {
         if (m_findPanel && m_findPanel->isVisible()) updateFindStatus();
         updateChrome();
+        if (m_expandButton) setExpanded(m_expandButton->isChecked());
     }
 }
 
@@ -1281,13 +1300,15 @@ void RemoteFileEditor::closeEvent(QCloseEvent *event)
         return document->dirty;
     });
     if (dirtyDocuments == 0) {
+        emit closing();
         event->accept();
         return;
     }
     const auto answer = QMessageBox::warning(this, QStringLiteral("未保存的修改"),
-        QStringLiteral("有 %1 个远端文件尚未保存，是否全部保存后关闭？").arg(dirtyDocuments),
+        QStringLiteral("有 %1 个文件尚未保存，是否全部保存后关闭？").arg(dirtyDocuments),
         QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
     if (answer == QMessageBox::Discard) {
+        emit closing();
         event->accept();
     } else if (answer == QMessageBox::Save) {
         m_closeAfterAllSaved = true;
@@ -1298,6 +1319,14 @@ void RemoteFileEditor::closeEvent(QCloseEvent *event)
     } else {
         event->ignore();
     }
+}
+
+void RemoteFileEditor::setExpanded(bool expanded)
+{
+    m_expandButton->setChecked(expanded);
+    m_expandButton->setIcon(terminalToolIcon(expanded ? ":/assets/file-area-restore.svg" : ":/assets/file-area-expand.svg"));
+    m_expandButton->setToolTip(expanded ? QStringLiteral("还原编辑区") : QStringLiteral("放大编辑区"));
+    m_expandButton->setAccessibleName(m_expandButton->toolTip());
 }
 
 } // namespace noxshell::ui

@@ -50,6 +50,9 @@ endif()
 qt_standard_project_setup()
 
 set(NOXSHELL_CORE_SOURCES
+    src/core/LocalHost.cpp
+    src/core/LocalHost.h
+    src/core/SshSessionLocal.cpp
     src/core/TcpLatencyProbe.cpp
     src/core/TcpLatencyProbe.h
     src/core/LocalAgentProcess.cpp
@@ -77,6 +80,7 @@ set(NOXSHELL_CORE_SOURCES
     src/core/MetricsCollectionPolicy.h
     src/core/MonitoringData.h
     src/core/RemoteFileEntry.h
+    src/core/SafeRemoval.h
     src/core/RemoteDirectoryFallback.cpp
     src/core/RemoteDirectoryFallback.h
     src/core/RdpLauncher.cpp

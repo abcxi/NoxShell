@@ -1,7 +1,10 @@
 #include "../src/core/Libssh2Worker.h"
 
 #include <QElapsedTimer>
+#include <QDir>
 #include <QFileInfo>
+#include <QFile>
+#include <QTemporaryDir>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -14,6 +17,9 @@
 
 #include <chrono>
 #include <thread>
+#ifndef Q_OS_WIN
+#include <unistd.h>
+#endif
 
 namespace {
 constexpr auto kSyntheticPassword = "noxshell-integration-test-only";
@@ -159,6 +165,110 @@ private slots:
         QTest::newRow("dependency-missing") << QStringLiteral("error");
         QTest::newRow("output-bounded") << QStringLiteral("oversized");
     }
+    void recursiveSftpRemoval_data()
+    {
+        QTest::addColumn<bool>("cancel");
+        QTest::newRow("complete") << false;
+        QTest::newRow("cancel-partway") << true;
+    }
+    void recursiveSftpRemoval()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX OpenSSH fixture");
+#else
+        QFETCH(bool, cancel);
+        if (!QFileInfo::exists("/usr/libexec/sftp-server") && !QFileInfo::exists("/usr/lib/openssh/sftp-server") && !QFileInfo::exists("/usr/lib/ssh/sftp-server"))
+            QSKIP("OpenSSH sftp-server unavailable");
+        QTemporaryDir temporary; QVERIFY(temporary.isValid());
+        const auto base = QFileInfo(temporary.path()).canonicalFilePath();
+        const auto root = base + "/.stage";
+        QVERIFY(QDir().mkpath(root + "/nested/empty"));
+        QFile outside(base + "/keep"); QVERIFY(outside.open(QIODevice::WriteOnly)); outside.write("keep"); outside.close();
+        for (int i = 0; i < 40; ++i) {
+            QFile file(root + QString("/nested/.file%1").arg(i)); QVERIFY(file.open(QIODevice::WriteOnly)); file.write("temporary");
+        }
+        QVERIFY(QFile::link(base, root + "/external-link"));
+        QVERIFY(QFile::link(root, base + "/parent-link"));
+        LocalSshServer server; QVERIFY2(server.start({"-sftp-root", base}), server.error().constData());
+        noxshell::Libssh2Worker worker; trustLocalFixture(worker); worker.connectTo(fixtureProfile(server.port));
+        QSignalSpy done(&worker, &noxshell::Libssh2Worker::fileOperationFinished), failed(&worker, &noxshell::Libssh2Worker::fileOperationFailed);
+        worker.setDesiredRemovalRequest(1);
+        worker.removePath(1, base + "/parent-link/nested", true);
+        QCOMPARE(failed.count(), 1); QVERIFY(failed.last().last().toString().contains(QStringLiteral("父路径")));
+        QVERIFY(QFileInfo::exists(root + "/nested/.file0")); failed.clear();
+        worker.setDesiredRemovalRequest(2); worker.setDesiredRemovalRequest(0);
+        worker.removePath(2, root, true); QCOMPARE(failed.count(), 1);
+        QVERIFY(QFileInfo::exists(root + "/nested/.file0")); failed.clear();
+        connect(&worker, &noxshell::Libssh2Worker::fileOperationProgress, &worker,
+            [&](quint64, noxshell::RemoteFileOperation, const QString &, quint64 count, quint64) {
+                if (cancel && count >= 32) worker.setDesiredRemovalRequest(0);
+            });
+        worker.setDesiredRemovalRequest(3); worker.removePath(3, root, true);
+        if (cancel) {
+            QCOMPARE(done.count(), 0); QCOMPARE(failed.count(), 1);
+            QVERIFY(failed.last().last().toString().contains(QStringLiteral("已取消")));
+            QVERIFY(QFileInfo::exists(root));
+            QVERIFY(QDir(root + "/nested").entryList(QDir::Files | QDir::Hidden).size() < 40);
+        } else {QCOMPARE(done.count(), 1); QCOMPARE(failed.count(), 0); QVERIFY(!QFileInfo::exists(root));}
+        QVERIFY(outside.open(QIODevice::ReadOnly)); QCOMPARE(outside.readAll(), QByteArray("keep"));
+        worker.disconnectFromHost();
+#endif
+    }
+
+    void uploadAndSavePreserveTargetMetadata_data()
+    {
+        QTest::addColumn<bool>("editor"); QTest::addColumn<bool>("denyMetadata"); QTest::addColumn<bool>("differentGroup");
+        QTest::newRow("upload-preserves") << false << false << false;
+        QTest::newRow("editor-preserves") << true << false << false;
+        QTest::newRow("upload-refuses-metadata-loss") << false << true << false;
+        QTest::newRow("editor-refuses-metadata-loss") << true << true << false;
+        QTest::newRow("upload-preserves-other-group") << false << false << true;
+        QTest::newRow("editor-preserves-other-group") << true << false << true;
+        QTest::newRow("upload-refuses-other-group-loss") << false << true << true;
+    }
+    void uploadAndSavePreserveTargetMetadata()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("OpenSSH SFTP POSIX fixture");
+#else
+        QFETCH(bool, editor); QFETCH(bool, denyMetadata); QFETCH(bool, differentGroup);
+        if (!QFileInfo::exists("/usr/libexec/sftp-server") && !QFileInfo::exists("/usr/lib/openssh/sftp-server") && !QFileInfo::exists("/usr/lib/ssh/sftp-server"))
+            QSKIP("Local OpenSSH sftp-server executable is unavailable");
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto path = directory.filePath("target");
+        const QByteArray original("original target"), incoming("new uploaded content");
+        QFile target(path); QVERIFY(target.open(QIODevice::WriteOnly)); target.write(original); target.close();
+        if (differentGroup) {
+            const auto initialGid = QFileInfo(path).groupId();
+            QVector<gid_t> groups(qMax(0, ::getgroups(0, nullptr))); bool changed = false;
+            if (!groups.isEmpty() && ::getgroups(groups.size(), groups.data()) >= 0)
+                for (const auto group : groups) if (group != initialGid && ::chown(QFile::encodeName(path).constData(), uid_t(-1), group) == 0) {changed = true; break;}
+            if (!changed) QSKIP("No alternate writable supplementary group for the temporary fixture");
+        }
+        QVERIFY(target.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup | QFile::ExeGroup | QFile::ExeOther));
+        const QFileInfo before(path);
+        const auto permissions = before.permissions(); const auto uid = before.ownerId(), gid = before.groupId();
+        QFile source(directory.filePath("source")); QVERIFY(source.open(QIODevice::WriteOnly)); source.write(incoming); source.close();
+        LocalSshServer server;
+        QStringList args{"-sftp-root", directory.path()}; if (denyMetadata) args << "-sftp-deny-metadata";
+        QVERIFY2(server.start(args), server.error().constData());
+        noxshell::Libssh2Worker worker; trustLocalFixture(worker); worker.connectTo(fixtureProfile(server.port));
+        QSignalSpy uploaded(&worker, &noxshell::Libssh2Worker::fileOperationFinished), uploadFailed(&worker, &noxshell::Libssh2Worker::fileOperationFailed);
+        QSignalSpy saved(&worker, &noxshell::Libssh2Worker::remoteFileWritten), saveFailed(&worker, &noxshell::Libssh2Worker::remoteFileWriteFailed);
+        if (editor) worker.writeFile(1, path, incoming, true); else worker.uploadFile(1, source.fileName(), path, 0);
+        if (denyMetadata) {
+            QTRY_COMPARE(editor ? saveFailed.count() : uploadFailed.count(), 1);
+            const auto error = editor ? saveFailed.last().last().toString() : uploadFailed.last().last().toString();
+            QVERIFY2(error.contains(QStringLiteral("未替换原文件")), qPrintable(error));
+            QCOMPARE(editor ? saved.count() : uploaded.count(), 0);
+        } else QTRY_COMPARE(editor ? saved.count() : uploaded.count(), 1);
+        QVERIFY(target.open(QIODevice::ReadOnly)); QCOMPARE(target.readAll(), denyMetadata ? original : incoming); target.close();
+        const QFileInfo after(path);
+        QCOMPARE(after.permissions(), permissions); QCOMPARE(after.ownerId(), uid); QCOMPARE(after.groupId(), gid);
+        worker.disconnectFromHost();
+#endif
+    }
+
     void serverToolsResult()
     {
         QFETCH(QString, mode);

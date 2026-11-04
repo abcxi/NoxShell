@@ -1,4 +1,5 @@
 #include "Libssh2Worker.h"
+#include "SafeRemoval.h"
 #include "ProxyTunnel.h"
 #include "DirectorySizeCommand.h"
 #include "RemoteDirectoryFallback.h"
@@ -89,6 +90,48 @@ QString nativePath(const QString &path)
         return QDir::home().filePath(path.mid(2));
     }
     return path;
+}
+
+QString checkRegularRemotePath(LIBSSH2_SFTP *sftp, const QByteArray &path,
+    LIBSSH2_SFTP_ATTRIBUTES &attributes, bool &exists)
+{
+    exists = libssh2_sftp_lstat(sftp, path.constData(), &attributes) == 0;
+    if (!exists) return libssh2_sftp_last_error(sftp) == LIBSSH2_FX_NO_SUCH_FILE ? QString{}
+        : QStringLiteral("无法检查远端文件属性（SFTP %1），未替换原文件").arg(libssh2_sftp_last_error(sftp));
+    if (!(attributes.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) || !LIBSSH2_SFTP_S_ISREG(attributes.permissions))
+        return QStringLiteral("目标或临时路径不是可确认的普通文件，不覆盖目录、链接或特殊文件");
+    return {};
+}
+
+QString preserveReplacementMetadata(LIBSSH2_SFTP *sftp, LIBSSH2_SFTP_HANDLE *temporary, const QByteArray &destination)
+{
+    LIBSSH2_SFTP_ATTRIBUTES original{}, staged{}; bool exists = false;
+    auto failure = checkRegularRemotePath(sftp, destination, original, exists);
+    if (!failure.isEmpty() || !exists) return failure;
+    constexpr auto required = LIBSSH2_SFTP_ATTR_UIDGID | LIBSSH2_SFTP_ATTR_PERMISSIONS;
+    if ((original.flags & required) != required || libssh2_sftp_fstat(temporary, &staged) != 0
+        || (staged.flags & required) != required)
+        return QStringLiteral("无法完整读取权限及用户/用户组，未替换原文件");
+    const bool ownerChanged = staged.uid != original.uid || staged.gid != original.gid;
+    if (ownerChanged) {
+        LIBSSH2_SFTP_ATTRIBUTES owner{}; owner.flags = LIBSSH2_SFTP_ATTR_UIDGID;
+        owner.uid = original.uid; owner.gid = original.gid;
+        if (libssh2_sftp_fstat_ex(temporary, &owner, 1) != 0)
+            return QStringLiteral("无法保留目标原用户/用户组（SFTP %1），未替换原文件").arg(libssh2_sftp_last_error(sftp));
+    }
+    // chown may clear setuid/setgid, so restore mode after ownership, before rename.
+    if (ownerChanged || (staged.permissions & 07777U) != (original.permissions & 07777U)) {
+        LIBSSH2_SFTP_ATTRIBUTES mode{}; mode.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
+        mode.permissions = original.permissions & 07777U;
+        if (libssh2_sftp_fstat_ex(temporary, &mode, 1) != 0)
+            return QStringLiteral("无法保留目标原权限（SFTP %1），未替换原文件").arg(libssh2_sftp_last_error(sftp));
+    }
+    LIBSSH2_SFTP_ATTRIBUTES verified{};
+    if (libssh2_sftp_fstat(temporary, &verified) != 0 || (verified.flags & required) != required
+        || verified.uid != original.uid || verified.gid != original.gid
+        || (verified.permissions & 07777U) != (original.permissions & 07777U))
+        return QStringLiteral("目标权限或用户/用户组保留校验失败，未替换原文件");
+    return {};
 }
 
 QString commitRemoteTemporaryFile(LIBSSH2_SFTP *sftp, const QByteArray &temporary,
@@ -1082,7 +1125,10 @@ void Libssh2Worker::uploadFile(quint64 requestId, const QString &localPath, cons
     m_cancelTransferId.store(0, std::memory_order_relaxed);
     const auto temporaryPath = remotePath + QStringLiteral(".noxshell.part");
     const auto temporaryBytes = temporaryPath.toUtf8();
-    QString failure;
+    const auto destinationBytes = remotePath.toUtf8();
+    LIBSSH2_SFTP_ATTRIBUTES original{}, temporaryAttributes{}; bool exists = false;
+    QString failure = checkRegularRemotePath(sftp, destinationBytes, original, exists);
+    if (failure.isEmpty()) failure = checkRegularRemotePath(sftp, temporaryBytes, temporaryAttributes, exists);
     const auto total = static_cast<quint64>(local.size());
     quint64 completed = 0;
     LIBSSH2_SFTP_ATTRIBUTES partialAttributes{};
@@ -1109,7 +1155,7 @@ void Libssh2Worker::uploadFile(quint64 requestId, const QString &localPath, cons
     const auto rateStart = completed;
 
     if (!remote) {
-        failure = QStringLiteral("无法创建远端临时文件（SFTP %1）").arg(libssh2_sftp_last_error(sftp));
+        if (failure.isEmpty()) failure = QStringLiteral("无法创建远端临时文件（SFTP %1）").arg(libssh2_sftp_last_error(sftp));
     } else {
         QByteArray buffer(64 * 1024, Qt::Uninitialized);
         while (!local.atEnd() && failure.isEmpty()) {
@@ -1148,13 +1194,13 @@ void Libssh2Worker::uploadFile(quint64 requestId, const QString &localPath, cons
         }
     }
     if (remote) {
+        if (failure.isEmpty()) failure = preserveReplacementMetadata(sftp, remote, destinationBytes);
         if (failure.isEmpty() && libssh2_sftp_fsync(remote) != 0
             && libssh2_sftp_last_error(sftp) != LIBSSH2_FX_OP_UNSUPPORTED) {
             failure = QStringLiteral("同步远端文件失败（SFTP %1）").arg(libssh2_sftp_last_error(sftp));
         }
         libssh2_sftp_close(remote);
     }
-    const auto destinationBytes = remotePath.toUtf8();
     if (failure.isEmpty()) failure = commitRemoteTemporaryFile(sftp, temporaryBytes, destinationBytes, true);
     endSftpOperation(sftp);
 
@@ -1339,12 +1385,16 @@ void Libssh2Worker::writeFile(quint64 requestId, const QString &remotePath, cons
     if (!sftp) {
         failure = QStringLiteral("无法初始化 SFTP：%1").arg(lastSessionError());
     } else {
-        destinationExists = libssh2_sftp_lstat(sftp, destination.constData(), &existing) == 0;
+        failure = checkRegularRemotePath(sftp, destination, existing, destinationExists);
         if (destinationExists && !overwrite) {
             failure = QStringLiteral("目标名称已存在");
         } else if (destinationExists && (existing.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS)) {
             permissions = static_cast<long>(existing.permissions & 07777);
         }
+    }
+    if (failure.isEmpty() && sftp) {
+        LIBSSH2_SFTP_ATTRIBUTES temporaryAttributes{}; bool exists = false;
+        failure = checkRegularRemotePath(sftp, temporary, temporaryAttributes, exists);
     }
     if (failure.isEmpty() && sftp) {
         remote = libssh2_sftp_open_ex(sftp, temporary.constData(), temporary.size(),
@@ -1365,6 +1415,7 @@ void Libssh2Worker::writeFile(quint64 requestId, const QString &remotePath, cons
         offset += static_cast<qsizetype>(written);
     }
     if (remote) {
+        if (failure.isEmpty()) failure = preserveReplacementMetadata(sftp, remote, destination);
         if (failure.isEmpty() && libssh2_sftp_fsync(remote) != 0
             && libssh2_sftp_last_error(sftp) != LIBSSH2_FX_OP_UNSUPPORTED) {
             failure = QStringLiteral("同步远端文件失败（SFTP %1）").arg(libssh2_sftp_last_error(sftp));
@@ -1372,12 +1423,6 @@ void Libssh2Worker::writeFile(quint64 requestId, const QString &remotePath, cons
         libssh2_sftp_close(remote);
     }
     if (failure.isEmpty()) failure = commitRemoteTemporaryFile(sftp, temporary, destination, overwrite);
-    if (failure.isEmpty() && destinationExists && (existing.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS)) {
-        LIBSSH2_SFTP_ATTRIBUTES preserved{};
-        preserved.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
-        preserved.permissions = existing.permissions;
-        libssh2_sftp_setstat(sftp, destination.constData(), &preserved);
-    }
     if (!failure.isEmpty() && sftp) libssh2_sftp_unlink_ex(sftp, temporary.constData(), temporary.size());
     if (sftp) libssh2_sftp_shutdown(sftp);
     libssh2_session_set_timeout(m_session, kConnectTimeoutMs);
@@ -1428,17 +1473,63 @@ void Libssh2Worker::renamePath(quint64 requestId, const QString &sourcePath, con
 void Libssh2Worker::removePath(quint64 requestId, const QString &path, bool directory)
 {
     if (deferDuringSizeChannelSetup([=, this] { removePath(requestId, path, directory); })) return;
+    if (m_desiredRemovalRequest.load() != requestId || connectionCanceled()) {
+        emit fileOperationFailed(requestId, RemoteFileOperation::Remove, path, QStringLiteral("已取消删除"));
+        return;
+    }
     LIBSSH2_SFTP *sftp = nullptr;
     if (!beginSftpOperation(requestId, RemoteFileOperation::Remove, path, sftp)) return;
-    const auto bytes = path.toUtf8();
-    const int result = directory ? libssh2_sftp_rmdir_ex(sftp, bytes.constData(), bytes.size())
-                                 : libssh2_sftp_unlink_ex(sftp, bytes.constData(), bytes.size());
-    const auto sftpError = libssh2_sftp_last_error(sftp);
+    // Bound each blocking RPC; the whole traversal has a separate 60 s budget.
+    libssh2_session_set_timeout(m_session, 2000);
+    removal::Backend io;
+    io.canceled = [this, requestId] { return connectionCanceled() || m_desiredRemovalRequest.load() != requestId; };
+    io.stat = [sftp](const QString &name, removal::Node &node) -> QString {
+        LIBSSH2_SFTP_ATTRIBUTES attrs{};
+        const auto bytes = name.toUtf8();
+        if (libssh2_sftp_lstat(sftp, bytes.constData(), &attrs) != 0 || !(attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS))
+            return QStringLiteral("无法检查目标类型：%1（SFTP %2）").arg(name).arg(libssh2_sftp_last_error(sftp));
+        node.directory = LIBSSH2_SFTP_S_ISDIR(attrs.permissions);
+        node.link = LIBSSH2_SFTP_S_ISLNK(attrs.permissions);
+        if (!node.directory && !node.link && !LIBSSH2_SFTP_S_ISREG(attrs.permissions))
+            return QStringLiteral("拒绝删除特殊文件：%1").arg(name);
+        return {};
+    };
+    io.list = [sftp, &io](const QString &name, QStringList &names, int cap) -> QString {
+        const auto bytes = name.toUtf8();
+        auto *handle = libssh2_sftp_opendir(sftp, bytes.constData());
+        if (!handle) return QStringLiteral("无法读取待删除目录：%1").arg(name);
+        QString error;
+        QElapsedTimer scanClock; scanClock.start();
+        for (;;) {
+            if (io.canceled() || scanClock.elapsed() > 60000) {error = QStringLiteral("已取消删除或目录扫描超时"); break;}
+            char buffer[4096]; LIBSSH2_SFTP_ATTRIBUTES attrs{};
+            const auto count = libssh2_sftp_readdir(handle, buffer, sizeof(buffer), &attrs);
+            if (count == 0) break;
+            if (count < 0 || count >= int(sizeof(buffer))) {error = QStringLiteral("读取目录失败或名称过长：%1").arg(name); break;}
+            const QByteArray raw(buffer, count);
+            const auto child = QString::fromUtf8(raw);
+            if (child.toUtf8() != raw) {error = QStringLiteral("文件名并非有效 UTF-8，未开始删除"); break;}
+            if (child == "." || child == "..") continue;
+            if (names.size() >= cap) {error = QStringLiteral("超过 10000 项删除限制，未开始删除"); break;}
+            names.append(child);
+        }
+        libssh2_sftp_closedir(handle);
+        return error;
+    };
+    io.erase = [sftp](const removal::Node &node) -> QString {
+        const auto bytes = node.path.toUtf8();
+        const int result = node.directory && !node.link
+            ? libssh2_sftp_rmdir_ex(sftp, bytes.constData(), bytes.size())
+            : libssh2_sftp_unlink_ex(sftp, bytes.constData(), bytes.size());
+        return result == 0 ? QString{} : QStringLiteral("删除失败：%1（SFTP %2）").arg(node.path).arg(libssh2_sftp_last_error(sftp));
+    };
+    io.progress = [this, requestId, path](quint64 completed, quint64 total) {
+        emit fileOperationProgress(requestId, RemoteFileOperation::Remove, path, completed, total);
+    };
+    const auto error = removal::run(path, directory, io);
     endSftpOperation(sftp);
-    if (result == 0) emit fileOperationFinished(requestId, RemoteFileOperation::Remove, path);
-    else emit fileOperationFailed(requestId, RemoteFileOperation::Remove, path,
-        directory ? QStringLiteral("删除目录失败；仅支持删除空目录（SFTP %1）").arg(sftpError)
-                  : QStringLiteral("删除文件失败（SFTP %1）").arg(sftpError));
+    if (error.isEmpty()) emit fileOperationFinished(requestId, RemoteFileOperation::Remove, path);
+    else emit fileOperationFailed(requestId, RemoteFileOperation::Remove, path, error);
 }
 
 void Libssh2Worker::changePermissions(quint64 requestId, const QString &path, quint32 permissions,

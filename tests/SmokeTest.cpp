@@ -35,6 +35,7 @@
 #include "../src/ui/SettingsPage.h"
 #include "../src/ui/AgentPanel.h"
 #include "../src/core/AppSettings.h"
+#include "../src/core/SafeRemoval.h"
 #include "../src/core/ProxyTunnel.h"
 #include "../src/core/LocalAgentProcess.h"
 #include "../src/core/TcpLatencyProbe.h"
@@ -45,6 +46,7 @@
 #include <future>
 #include <thread>
 #include "../src/ui/TerminalWorkspace.h"
+#include "../src/core/LocalHost.h"
 #include "../src/ui/TransferQueuePanel.h"
 #include "../src/ui/TerminalView.h"
 #include "../src/ui/TerminalInputSourceScope.h"
@@ -62,6 +64,10 @@
 #include <QDropEvent>
 #include <QEventLoop>
 #include <QDoubleSpinBox>
+#include <QCompleter>
+#include <QKeySequenceEdit>
+#include <QSlider>
+#include <QShortcut>
 #include <QDir>
 #include <QDesktopServices>
 #include <QFile>
@@ -75,6 +81,7 @@
 #include <QImage>
 #include <QInputMethodEvent>
 #include <QLabel>
+#include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLayout>
@@ -126,9 +133,10 @@ bool nativeProbeTerminalCommitText(QWidget *terminal, const QString &text);
 bool nativeProbeTerminalEscape(QWidget *terminal);
 bool nativeProbeTerminalOptionArrow(QWidget *terminal, bool left);
 bool nativeProbeTitlebarClick(QWidget *window, const QString &identifier);
+QString nativeProbeTitlebarControlTitle(QWidget *window, const QString &identifier);
+bool nativeProbeTitlebarControlIsCompactIcon(QWidget *window, const QString &identifier);
 bool nativeProbeTitlebarSelect(QWidget *window, int index, int mode);
 bool nativeProbeTitlebarTabMenu(QWidget *window, int index, const QString &actionName);
-bool nativeProbeTitlebarHover(QWidget *window);
 bool nativeProbeTitlebarMenuVisible(QWidget *window);
 bool nativeProbeSelectTheme(QWidget *window, int mode);
 bool nativeProbeCaptureWindow(QWidget *window, const QString &path);
@@ -1467,7 +1475,7 @@ private slots:
         QVERIFY(filled);
         QCOMPARE(repository.loadServers().size(), initialServers + 2);
         QCOMPARE(store.saveCalls, 1);
-        home->setCurrentIndex(2);
+        home->setCurrentIndex(1);
         auto *list = panel->findChild<QTreeWidget *>(QStringLiteral("savedCredentialList"));
         QCOMPARE(list->topLevelItem(0)->text(3), QStringLiteral("2"));
         list->setCurrentItem(list->topLevelItem(0));
@@ -2801,6 +2809,249 @@ private slots:
         QCOMPARE(workspace->findChildren<FilePanel*>(),files);
     }
 
+    void settingsImportIsValidatedAndRefreshesNonAiControls()
+    {
+        using namespace noxshell; using namespace noxshell::ui; SettingsGuard guard;
+        MemoryCredentialStore credentials; SettingsPage page(&credentials);
+        const auto originalSize=AppSettings::value("terminal/fontSize");
+        const auto originalAi=AppSettings::value("ai/enabled"), originalAgent=AppSettings::value("agent/default");
+        AppSettings::instance()->setValue("proxy/credentialRef","synthetic-existing-reference");
+        QSettings().setValue("private/password","must-not-export");
+        const auto exported=AppSettings::exportSettings();
+        QVERIFY(!exported.contains("must-not-export"));QVERIFY(!exported.contains("synthetic-existing-reference"));
+        QJsonObject values{{"terminal/fontSize",18},{"terminal/lineSpacing",1.4},{"terminal/copyOnSelect",true},
+            {"terminal/backgroundOpacity",55},{"terminal/cursorShape","beam"},{"proxy/mode","manual"},
+            {"proxy/host","fixture-proxy.invalid"},{"proxy/port",19080},{"shortcuts/files","Ctrl+Alt+F6"},
+            {"proxy/credentialRef","must-not-import"},{"unknown/future-setting",123}};
+        const auto document=[&]{return QJsonDocument(QJsonObject{{"format","noxshell-settings-v1"},{"settings",values}}).toJson();};
+        QSignalSpy changes(AppSettings::instance(),&AppSettings::changed);
+        values["terminal/fontSize"]=900;
+        QVERIFY(AppSettings::importSettings(document()).contains(QStringLiteral("未应用")));
+        QCOMPARE(AppSettings::value("terminal/fontSize"),originalSize);QCOMPARE(changes.count(),0);
+        values["terminal/fontSize"]=18;
+        const auto error=AppSettings::importSettings(document());QVERIFY2(error.isEmpty(),qPrintable(error));
+        QCOMPARE(changes.count(),1);
+        QCOMPARE(page.findChild<QSpinBox*>("setting_terminal_fontSize")->value(),18);
+        QCOMPARE(page.findChild<QDoubleSpinBox*>("setting_terminal_lineSpacing")->value(),1.4);
+        QVERIFY(page.findChild<QCheckBox*>("setting_terminal_copyOnSelect")->isChecked());
+        QCOMPARE(page.findChild<QSlider*>("setting_terminal_backgroundOpacity")->value(),55);
+        QCOMPARE(page.findChild<QComboBox*>("setting_terminal_cursorShape")->currentData().toString(),QString("beam"));
+        QCOMPARE(page.findChild<QLineEdit*>("proxyHost")->text(),QString("fixture-proxy.invalid"));
+        QVERIFY(page.findChild<QLineEdit*>("proxyHost")->isEnabled());
+        QCOMPARE(page.findChild<QKeySequenceEdit*>("setting_shortcuts_files")->keySequence(),QKeySequence("Ctrl+Alt+F6"));
+        QCOMPARE(page.findChild<QStackedWidget*>("settingsPages")->count(),9);
+        QVERIFY(AppSettings::value("proxy/credentialRef").toString().isEmpty()); // new endpoint must not inherit the old password
+        AppSettings::instance()->setValue("proxy/credentialRef","synthetic-existing-reference");
+        QVERIFY(AppSettings::importSettings(document()).isEmpty()); // unchanged endpoint keeps its existing reference
+        QCOMPARE(AppSettings::value("proxy/credentialRef").toString(),QString("synthetic-existing-reference"));
+        QCOMPARE(AppSettings::value("ai/enabled"),originalAi);QCOMPARE(AppSettings::value("agent/default"),originalAgent);
+        QCOMPARE(credentials.loadCalls,0);QCOMPARE(credentials.saveCalls,0);
+        QVERIFY(!AppSettings::importSettings("invalid json").isEmpty());
+        QVERIFY(!AppSettings::importSettings(QByteArray(1024*1024+1,'x')).isEmpty());
+        values["terminal/backgroundImage"]=QJsonObject{{"invalid","not a path"}};
+        const auto beforeInvalid=AppSettings::exportSettings();
+        QVERIFY(!AppSettings::importSettings(document()).isEmpty());QCOMPARE(AppSettings::exportSettings(),beforeInvalid);
+    }
+
+    void settingsShortcutsAreSafeLiveAndResettable()
+    {
+        using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
+        QTemporaryDir temporary;MemoryCredentialStore credentials;
+        MainWindow window(temporary.filePath("settings-shortcuts.sqlite"),nullptr,&credentials);
+        auto *workspace=window.findChild<TerminalWorkspace*>();
+        ServerProfile profile;profile.id="shortcuts-fixture";profile.connectionMode=ConnectionMode::Demo;
+        workspace->openOrActivate(profile,false);
+        SettingsPage page(&credentials);
+        const QString key="shortcuts/files";
+        AppSettings::instance()->setValue(key,"Ctrl+Alt+F6");
+        QCOMPARE(workspace->findChild<QAction*>("terminalSplitVerticalAction")->shortcut(),QKeySequence(AppSettings::defaultValue("shortcuts/splitVertical").toString()));
+        AppSettings::instance()->setValue("shortcuts/splitVertical","Ctrl+Alt+F7");
+        QCOMPARE(workspace->findChild<QAction*>("terminalSplitVerticalAction")->shortcut(),QKeySequence("Ctrl+Alt+F7"));
+        AppSettings::instance()->setValue("shortcuts/settings","Ctrl+Alt+F8");
+        QCOMPARE(window.findChild<QShortcut*>("openSettingsShortcut")->key(),QKeySequence("Ctrl+Alt+F8"));
+        AppSettings::instance()->setValue(key,"Ctrl+C");QCOMPARE(AppSettings::value(key).toString(),QString("Ctrl+Alt+F6"));
+        AppSettings::instance()->setValue(key,"A");QCOMPARE(AppSettings::value(key).toString(),QString("Ctrl+Alt+F6"));
+        AppSettings::instance()->setValue(key,"Alt+Left");QCOMPARE(AppSettings::value(key).toString(),QString("Ctrl+Alt+F6"));
+        AppSettings::instance()->setValue(key,"Ctrl+Alt+F7");QCOMPARE(AppSettings::value(key).toString(),QString("Ctrl+Alt+F6"));
+        auto *edit=page.findChild<QKeySequenceEdit*>("setting_shortcuts_files");edit->setKeySequence(QKeySequence("Ctrl+C"));
+        QVERIFY(QMetaObject::invokeMethod(edit,"editingFinished",Qt::DirectConnection));
+        QCOMPARE(edit->keySequence(),QKeySequence("Ctrl+Alt+F6"));
+        const QJsonObject collision{{"shortcuts/files","Ctrl+Alt+F9"},{"shortcuts/settings","Ctrl+Alt+F9"},{"terminal/fontSize",21}};
+        const auto fontBefore=AppSettings::value("terminal/fontSize");
+        QVERIFY(!AppSettings::importSettings(QJsonDocument(QJsonObject{{"format","noxshell-settings-v1"},{"settings",collision}}).toJson()).isEmpty());
+        QCOMPARE(AppSettings::value("terminal/fontSize"),fontBefore);
+        QPushButton *reset=nullptr;for(auto *button:page.findChildren<QPushButton*>())if(button->text()==QStringLiteral("恢复默认快捷键"))reset=button;
+        QVERIFY(reset);reset->click();
+        QCOMPARE(edit->keySequence(),QKeySequence(AppSettings::defaultValue(key).toString()));
+        QCOMPARE(window.findChild<QShortcut*>("openSettingsShortcut")->key(),QKeySequence(AppSettings::defaultValue("shortcuts/settings").toString()));
+        AppSettings::instance()->setValue(key,"Ctrl+Alt+F6");AppSettings::instance()->reset();
+        QCOMPARE(AppSettings::value(key),AppSettings::defaultValue(key));
+        QCOMPARE(edit->keySequence(),QKeySequence(AppSettings::defaultValue(key).toString()));
+    }
+
+    void settingsHistoryCompletionDoesNotExecuteOnAccept()
+    {
+        using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
+        QTemporaryDir temporary;ServerRepository repository(temporary.filePath("completion.sqlite"),false);QVERIFY(repository.initialize());
+        ServerProfile profile;profile.id="completion-fixture";profile.name="fixture";profile.host="demo.local";profile.user="root";profile.connectionMode=ConnectionMode::Demo;
+        QVERIFY(repository.saveServer(profile));
+        QVERIFY(repository.recordCommand(profile.id,"echo alpha",QDateTime::currentDateTime().addSecs(-20)));
+        QVERIFY(repository.recordCommand(profile.id,"echo zeta",QDateTime::currentDateTime()));
+        AppSettings::instance()->setValue("terminal/autoComplete",true);AppSettings::instance()->setValue("terminal/completionAccept","Tab");
+        AppSettings::instance()->setValue("terminal/prediction",true);
+        SshSession session(&repository,nullptr);TerminalPanel panel(&session,&repository);panel.resize(900,500);panel.show();
+        panel.connectToServer(profile);QTRY_VERIFY(session.isConnected());
+        auto *input=panel.findChild<QLineEdit*>("terminalInput");QVERIFY(input && input->completer());
+        auto *completer=input->completer();QSignalSpy submitted(&panel,&TerminalPanel::commandSubmitted);
+        const auto open=[&]{input->setFocus();input->setText("echo ");completer->setCompletionPrefix("echo ");completer->complete();completer->popup()->setCurrentIndex(completer->completionModel()->index(0,0));};
+        open();QTRY_VERIFY(completer->popup()->isVisible());QTest::keyClick(input,Qt::Key_Tab);
+        QCOMPARE(input->text(),QString("echo zeta"));QCOMPARE(submitted.count(),0);
+        AppSettings::instance()->setValue("terminal/prediction",false);open();
+        QTRY_VERIFY(completer->popup()->isVisible());QTest::keyClick(input,Qt::Key_Tab);
+        QCOMPARE(input->text(),QString("echo alpha"));QCOMPARE(submitted.count(),0);
+        AppSettings::instance()->setValue("terminal/completionCycle","ctrl");
+        AppSettings::instance()->setValue("terminal/completionWrap",true);open();QTRY_VERIFY(completer->popup()->isVisible());
+#ifdef Q_OS_MACOS
+        constexpr auto controlModifier=Qt::MetaModifier;
+#else
+        constexpr auto controlModifier=Qt::ControlModifier;
+#endif
+        QTest::keyClick(input,Qt::Key_N,controlModifier);QCOMPARE(completer->popup()->currentIndex().row(),1);
+        QTest::keyClick(input,Qt::Key_N,controlModifier);QCOMPARE(completer->popup()->currentIndex().row(),0);
+        completer->popup()->hide();
+        AppSettings::instance()->setValue("terminal/completionAccept","Enter");open();
+        QTRY_VERIFY(completer->popup()->isVisible());QTest::keyClick(input,Qt::Key_Return);
+        QCOMPARE(input->text(),QString("echo alpha"));QCOMPARE(submitted.count(),0);
+        QTest::keyClick(input,Qt::Key_Return);QCOMPARE(submitted.count(),1);
+        AppSettings::instance()->setValue("terminal/autoComplete",false);QVERIFY(!input->completer());
+        AppSettings::instance()->setValue("terminal/autoComplete",true);QVERIFY(input->completer());
+    }
+
+    void settingsAutoSaveAppliesToExistingDrafts()
+    {
+        using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
+        AppSettings::instance()->setValue("files/autoSave",false);
+        SshSession session(nullptr,nullptr);ServerProfile profile;profile.id="auto-save-fixture";profile.connectionMode=ConnectionMode::Demo;
+        session.connectTo(profile);QTRY_VERIFY(session.isConnected());
+        RemoteFileEditor editor(&session,"fixture","/var/www/app/README.md");
+        auto *text=editor.findChild<QPlainTextEdit*>("remoteFileEditorText");QVERIFY(text);QTRY_VERIFY(text->isEnabled());
+        QSignalSpy writes(&session,&SshSession::remoteFileWritten);
+        text->setPlainText("draft written before enabling auto-save");
+        AppSettings::instance()->setValue("files/autoSave",true);QTRY_COMPARE_WITH_TIMEOUT(writes.count(),1,4500);
+        text->setPlainText("second draft");AppSettings::instance()->setValue("files/autoSave",false);
+        QTest::qWait(3300);QCOMPARE(writes.count(),1);
+        AppSettings::instance()->setValue("files/autoSave",true);QTRY_COMPARE_WITH_TIMEOUT(writes.count(),2,4500);
+    }
+
+    void settingsBackgroundImagesAreBoundedAndVisible()
+    {
+        using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
+        QTemporaryDir temporary;QImage fixture(16,12,QImage::Format_RGB32);fixture.fill(QColor("#C02030"));
+        const auto path=temporary.filePath("background.png");QVERIFY(fixture.save(path));QString error;
+        QVERIFY(!TerminalView::readBackgroundImage(path,&error).isNull());QVERIFY(error.isEmpty());
+        QVERIFY(TerminalView::readBackgroundImage(temporary.filePath("missing.png"),&error).isNull());QVERIFY(!error.isEmpty());
+        QImage oversized(8193,1,QImage::Format_RGB32);oversized.fill(Qt::red);const auto big=temporary.filePath("oversized.png");QVERIFY(oversized.save(big));
+        QVERIFY(TerminalView::readBackgroundImage(big,&error).isNull());QVERIFY(!error.isEmpty());
+        AppSettings::instance()->setValue("terminal/palette","light");AppSettings::instance()->setValue("terminal/cursorBlink",false);
+        TerminalView view;view.resize(600,300);view.show();
+        AppSettings::instance()->setValue("terminal/backgroundFit","stretch");AppSettings::instance()->setValue("terminal/backgroundOpacity",100);
+        AppSettings::instance()->setValue("terminal/backgroundImage",path);QCoreApplication::processEvents();
+        QCOMPARE(view.grab().toImage().pixelColor(300,260),QColor("#C02030"));
+        AppSettings::instance()->setValue("terminal/backgroundOpacity",0);QCoreApplication::processEvents();
+        QCOMPARE(view.grab().toImage().pixelColor(300,260),terminalColors(false).background);
+        AppSettings::instance()->setValue("terminal/palette","dracula");QCoreApplication::processEvents();
+        QCOMPARE(view.grab().toImage().pixelColor(300,260),QColor("#282A36"));
+        SettingsPage page(nullptr);QVERIFY(page.findChild<QLabel*>("settingsRendererStatus"));
+        AppSettings::instance()->setValue("terminal/backgroundImage",temporary.filePath("missing.png"));
+        QVERIFY(page.findChild<QLabel*>("terminalBackgroundStatus")->text().contains(QStringLiteral("不可读")));
+    }
+
+    void settingsPasteCopyAndWheelRespectSafetyFlags()
+    {
+        using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
+        TerminalView view;view.resize(640,320);view.show();view.feedText("alpha beta");QTest::qWait(20);
+        const auto cell=view.cellSize();const auto origin=view.contentOrigin().toPoint();
+        const auto select=[&]{
+            view.clearSelection();const auto start=origin+QPoint(cell.width()/2,cell.height()/2);
+            const auto end=origin+QPoint(cell.width()*5+cell.width()/2,cell.height()/2);
+            QTest::mousePress(&view,Qt::LeftButton,Qt::NoModifier,start);QTest::mouseMove(&view,end);QTest::mouseRelease(&view,Qt::LeftButton,Qt::NoModifier,end);
+        };
+        AppSettings::instance()->setValue("terminal/copyOnSelect",false);QApplication::clipboard()->setText("unchanged");select();
+        QVERIFY(!view.selectedText().isEmpty());QCOMPARE(QApplication::clipboard()->text(),QString("unchanged"));
+        AppSettings::instance()->setValue("terminal/copyOnSelect",true);select();QCOMPARE(QApplication::clipboard()->text(),view.selectedText());
+        QSignalSpy input(&view,&TerminalView::inputGenerated);
+        const auto context=[&]{QContextMenuEvent event(QContextMenuEvent::Mouse,QPoint(20,20),view.mapToGlobal(QPoint(20,20)));QApplication::sendEvent(&view,&event);};
+        AppSettings::instance()->setValue("terminal/rightClick","paste");AppSettings::instance()->setValue("terminal/bracketedPaste",true);
+        view.feedText("\x1b[?2004h");QApplication::clipboard()->setText("fixture");context();QCOMPARE(input.last()[0].toByteArray(),QByteArray("\x1b[200~fixture\x1b[201~"));
+        AppSettings::instance()->setValue("terminal/bracketedPaste",false);context();QCOMPARE(input.last()[0].toByteArray(),QByteArray("fixture"));
+        input.clear();AppSettings::instance()->setValue("terminal/warnMultilinePaste",true);QApplication::clipboard()->setText("first\nsecond");
+        QTimer::singleShot(0,[]{auto *warning=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());QVERIFY(warning);warning->button(QMessageBox::Cancel)->click();});
+        context();QCOMPARE(input.count(),0);
+        AppSettings::instance()->setValue("terminal/rightClick","menu");context();
+        if(auto *menu=view.findChild<QMenu*>())menu->hide();QCOMPARE(input.count(),0);
+        view.clear(true);view.feedText("\x1b[?1049h");
+        const auto wheel=[&]{QWheelEvent event(QPointF(100,100),QPointF(view.mapToGlobal(QPoint(100,100))),QPoint{},QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);QApplication::sendEvent(&view,&event);};
+        AppSettings::instance()->setValue("terminal/wheelBehavior","arrows");wheel();QVERIFY(!input.isEmpty());input.clear();
+        AppSettings::instance()->setValue("terminal/wheelBehavior","scroll");wheel();QCOMPARE(input.count(),0);
+    }
+
+    void settingsHighlightLimitAndImportRefreshAreReal()
+    {
+        using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
+        QList<HighlightRule> rules;for(int i=0;i<64;++i)rules.append({QString("audit-%1").arg(i),QString("规则 %1").arg(i),QString("MARK%1").arg(i),QColor("#123456"),true,true});
+        AppSettings::saveHighlightRules(rules);SettingsPage page(nullptr);
+        bool warned=false;QTimer::singleShot(0,[&]{auto *message=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());QVERIFY(message);warned=true;message->accept();});
+        page.findChild<QPushButton*>("addHighlightRule")->click();QVERIFY(warned);QCOMPARE(AppSettings::highlightRules().size(),64);
+        const QJsonObject values{{"highlight/rules","[]"}};
+        const auto error=AppSettings::importSettings(QJsonDocument(QJsonObject{{"format","noxshell-settings-v1"},{"settings",values}}).toJson());
+        QVERIFY2(error.isEmpty(),qPrintable(error));QVERIFY(AppSettings::highlightRules().isEmpty());
+        for(auto *check:page.findChildren<QCheckBox*>())QVERIFY(!check->objectName().startsWith("highlight_"));
+        QCOMPARE(page.findChild<QStackedWidget*>("settingsPages")->count(),9);
+    }
+
+    void settingsRdpFullscreenChangesGeneratedConfiguration()
+    {
+        using namespace noxshell;SettingsGuard guard;ServerProfile profile;profile.host="192.0.2.20";profile.user="fixture";profile.connectionMode=ConnectionMode::Rdp;
+        for(const bool fullscreen:{false,true}) {
+            AppSettings::instance()->setValue("general/rdpImmersive",fullscreen);
+            QVERIFY(RdpLauncher::connectionFileContents(profile).contains(QString("screen mode id:i:%1").arg(fullscreen?2:1)));
+            QCOMPARE(RdpLauncher::launchSpec(profile,RdpClientPlatform::Linux,"xfreerdp").arguments.contains("/f"),fullscreen);
+        }
+    }
+
+    void settingsAppearanceAndMonitoringApplyToOpenSessions()
+    {
+        using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
+        QTemporaryDir temporary;MemoryCredentialStore credentials;MainWindow window(temporary.filePath("live-settings.sqlite"),nullptr,&credentials);
+        window.resize(1400,900);window.show();QTest::qWait(30);
+        auto *workspace=window.findChild<TerminalWorkspace*>();
+        ServerProfile profile;profile.id="live-settings-demo";profile.name="fixture";profile.connectionMode=ConnectionMode::Demo;
+        workspace->openOrActivate(profile,true);auto *session=workspace->findChild<SshSession*>();QVERIFY(session);QTRY_VERIFY(session->isConnected());
+        auto *view=workspace->findChild<TerminalView*>();QVERIFY(view);
+        view->feedText("\r\nkeep this transcript\r\n");
+        AppSettings::instance()->setValue("terminal/fontSize",18);QCOMPARE(view->appearance().pointSize,18);
+        AppSettings::instance()->setValue("terminal/lineSpacing",1.5);QCOMPARE(view->appearance().lineSpacing,1.5);
+        AppSettings::instance()->setValue("terminal/autoEnglishInput",false);QVERIFY(!view->appearance().autoEnglishInput);
+        QVERIFY2(view->plainText().contains("keep this transcript"),qPrintable(view->plainText()));
+        auto *timer=window.findChild<QTimer*>("metricsPollTimer");QVERIFY(timer);
+        AppSettings::instance()->setValue("general/serverStatus",false);QVERIFY(!timer->isActive());
+        QCoreApplication::processEvents();QSignalSpy samples(session,&SshSession::metricSampleReceived);
+        QVERIFY(QMetaObject::invokeMethod(timer,"timeout",Qt::DirectConnection));QTest::qWait(30);QCOMPARE(samples.count(),0);
+        AppSettings::instance()->setValue("general/serverStatus",true);QVERIFY(timer->isActive());timer->stop();
+        QTest::qWait(1250);QVERIFY(QMetaObject::invokeMethod(timer,"timeout",Qt::DirectConnection));QTRY_VERIFY(!samples.isEmpty());
+        QCOMPARE(workspace->findChild<SshSession*>(),session);QVERIFY(session->isConnected());
+    }
+
+    void settingsLocalShellSelectionDoesNotRunOrInstallAnything()
+    {
+        QVERIFY(noxshell::local::shell("invalid; shell").isEmpty());
+#ifndef Q_OS_WIN
+        const auto shell=noxshell::local::shell("sh");QVERIFY(!shell.isEmpty());QVERIFY(QFileInfo(shell).isExecutable());
+        QCOMPARE(QFileInfo(shell).fileName(),QString("sh"));
+        QCOMPARE(noxshell::local::shellArguments("sh"),QStringList({"-l","-i"}));
+#endif
+    }
+
     void settingsValidationAndStartupRestore()
     {
         using namespace noxshell;using namespace noxshell::ui;SettingsGuard guard;
@@ -2812,11 +3063,38 @@ private slots:
         QTemporaryDir dir;ServerRepository repo(dir.filePath("restore.sqlite"),true);QVERIFY(repo.initialize());auto servers=repo.loadServers();QVERIFY(servers.size()>2);
         QVERIFY(repo.saveTerminalState({servers[0].id,servers[2].id},1));MemoryCredentialStore credentials;
         AppSettings::instance()->setValue("general/openTerminal",true);
-        {TerminalWorkspace workspace(&repo,&credentials);QCOMPARE(workspace.sessionCount(),2);QCOMPARE(workspace.sessionTabs()->currentIndex(),1);QCOMPARE(credentials.loadCalls,0);
-            for(auto *session:workspace.findChildren<SshSession*>()){QVERIFY(!session->isConnected());QVERIFY(!session->isConnecting());}
-            workspace.showSettings(new SettingsPage(&credentials));QCOMPARE(workspace.sessionCount(),2);QCOMPARE(repo.loadTerminalState().serverIds.size(),2);
+        ServerProfile options; options.localDirectory = dir.path();
+#ifndef Q_OS_WIN
+        options.remoteShell = "/bin/sh"; options.localShellArguments = {"-c", "printf 'startup-local-ready\\n'; IFS= read -r value"};
+#else
+        options.remoteShell = dir.filePath("missing-test-shell.exe"); // Do not launch the real user shell from tests.
+#endif
+        {TerminalWorkspace workspace(&repo,&credentials);QCOMPARE(workspace.sessionCount(),0);
+            workspace.initializeStartup(options);
+            QCOMPARE(workspace.sessionCount(),1);QCOMPARE(workspace.sessionTabs()->count(),1);
+            auto *session = workspace.findChild<SshSession *>(); QVERIFY(session);
+            QCOMPARE(session->profile().connectionMode, ConnectionMode::Local);
+            QCOMPARE(session->profile().host, QStringLiteral("localhost"));
+#ifndef Q_OS_WIN
+            QTRY_VERIFY(session->isConnected());
+            auto *view = workspace.findChild<TerminalPanel *>()->findChild<TerminalView *>();
+            QTRY_VERIFY(view->plainText().contains("startup-local-ready"));
+#endif
+            workspace.initializeStartup(options);QCOMPARE(workspace.sessionCount(),1);
+            QCOMPARE(credentials.loadCalls,0); QCOMPARE(repo.loadServers().size(),servers.size());
+            QCOMPARE(repo.loadTerminalState().serverIds, QStringList({servers[0].id, servers[2].id}));
+            workspace.showSettings(new SettingsPage(&credentials));QCOMPARE(workspace.sessionCount(),1);
+            QCOMPARE(repo.loadServers().size(), servers.size());
         }
-        AppSettings::instance()->setValue("general/openTerminal",false);TerminalWorkspace empty(&repo,&credentials);QCOMPARE(empty.sessionCount(),0);
+        AppSettings::instance()->setValue("general/openTerminal",false);TerminalWorkspace empty(&repo,&credentials);empty.initializeStartup(options);QCOMPARE(empty.sessionCount(),0);
+        AppSettings::instance()->setValue("general/openTerminal",true);
+        MainWindow window(repo.databasePath(), nullptr, &credentials);
+        auto *workspace = window.findChild<TerminalWorkspace *>(); QVERIFY(workspace);
+        QCOMPARE(workspace->sessionCount(),0);
+        window.initializeStartup(options);QCOMPARE(workspace->sessionCount(),1);
+        window.initializeStartup(options);QCOMPARE(workspace->sessionCount(),1);
+        QCOMPARE(workspace->findChild<SshSession *>()->profile().connectionMode,ConnectionMode::Local);
+        QCOMPARE(credentials.loadCalls,0);
     }
 
     void agentAiRequestsAreExplicitAndPaneScoped()
@@ -3000,6 +3278,244 @@ private slots:
         QVERIFY(panel.findChild<QPushButton *>("agentDetect")->isHidden());
         QVERIFY(!panel.localProcess()->isRunning()); QVERIFY(panel.workspaceDirectory().isEmpty());
         QCOMPARE(input.count(), 0); QCOMPARE(commands.count(), 0); QCOMPARE(credentials.loadCalls, 0);
+    }
+
+    void localShellHasCorrectGridBeforeFirstOutput_data()
+    {
+        QTest::addColumn<int>("columns"); QTest::addColumn<int>("rows");
+        QTest::newRow("wide") << 137 << 41;
+        QTest::newRow("narrow") << 79 << 22;
+        QTest::newRow("startup") << 190 << 29;
+    }
+    void localShellHasCorrectGridBeforeFirstOutput()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX PTY dimensions fixture");
+#else
+        using namespace noxshell;
+        QFETCH(int, columns); QFETCH(int, rows);
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        SshSession session;
+        QSignalSpy output(&session, &SshSession::rawOutputReceived);
+        auto profile = local::profile(); profile.remoteShell = "/bin/sh";
+        profile.localShellArguments = {"-c", "printf 'preserved-banner\\nBOOT:'; stty size; printf 'ENV:%s:%s\\n' \"$COLUMNS\" \"$LINES\"; IFS= read -r value"};
+        profile.localDirectory = directory.path();
+        session.resizeTerminal(columns, rows, 1100, 600);
+        session.connectTo(profile);
+        const auto text = [&] {QByteArray bytes; for (const auto &args : output) bytes += args.first().toByteArray(); return bytes.replace("\r", "");};
+        QTRY_VERIFY_WITH_TIMEOUT(text().contains("ENV:"), 2500);
+        QVERIFY2(text().contains(QByteArray("BOOT:") + QByteArray::number(rows) + ' ' + QByteArray::number(columns)), text().constData());
+        QVERIFY2(text().contains(QByteArray("ENV:") + QByteArray::number(columns) + ':' + QByteArray::number(rows)), text().constData());
+        QVERIFY(text().contains("preserved-banner")); // No automatic clear or output discard.
+        session.disconnectFromHost();
+#endif
+    }
+
+    void localFirstPromptMatchesVisibleGridAndCancelDoesNotLaunch()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX first-prompt fixture");
+#else
+        using namespace noxshell; using namespace noxshell::ui;
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        ServerProfile options; options.remoteShell = "/bin/sh"; options.localDirectory = directory.path();
+        options.localShellArguments = {"-c", "printf 'FIRST_GRID:'; stty size; printf '%%'; i=1; while [ \"$i\" -lt \"$COLUMNS\" ]; do printf ' '; i=$((i+1)); done; printf '\\rfixture@local %% '; IFS= read -r value"};
+        MemoryCredentialStore credentials;
+        MainWindow window(directory.filePath("first-prompt.sqlite"), nullptr, &credentials);
+        auto *workspace = window.findChild<TerminalWorkspace *>(); QVERIFY(workspace);
+        // Exercise launch before the first visible layout, not only warmed-up tabs.
+        workspace->openLocalTerminal(true, options);
+        window.resize(1320, 820); window.show();
+        auto *view = workspace->findChild<TerminalPanel *>()->findChild<TerminalView *>(); QVERIFY(view);
+        QTRY_VERIFY_WITH_TIMEOUT(view->plainText().contains("fixture@local %"), 3000);
+        const auto expected = QStringLiteral("FIRST_GRID:%1 %2").arg(view->rows()).arg(view->columns());
+        QVERIFY2(view->plainText().contains(expected), qPrintable(view->plainText()));
+        const auto lines = view->plainText().split('\n');
+        int promptLines = 0;
+        for (const auto &line : lines) {
+            QVERIFY(line.trimmed() != QStringLiteral("%"));
+            promptLines += line.contains(QStringLiteral("fixture@local %"));
+        }
+        QCOMPARE(promptLines, 1);
+        QCOMPARE(credentials.loadCalls, 0);
+        SshSession canceled;
+        QSignalSpy output(&canceled, &SshSession::rawOutputReceived);
+        auto profile = local::profile(); profile.remoteShell = options.remoteShell;
+        profile.localShellArguments = options.localShellArguments; profile.localDirectory = directory.path();
+        canceled.connectTo(profile); QVERIFY(canceled.isConnecting());
+        canceled.disconnectFromHost();
+        QTest::qWait(80);
+        QVERIFY(!canceled.isConnected()); QVERIFY(!canceled.isConnecting());
+        QCOMPARE(output.count(), 0);
+        auto *process = canceled.findChild<LocalAgentProcess *>(); QVERIFY(process);
+        QVERIFY(!process->isRunning());
+#endif
+    }
+
+    void localPtyStopDuringStartupDoesNotBlockTheUi()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX PTY lifecycle fixture");
+#else
+        using namespace noxshell;
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        LocalAgentProcess process;
+        QSignalSpy finished(&process, &LocalAgentProcess::finished);
+        for (int i = 0; i < 8; ++i) {
+            QVERIFY(process.start("/bin/sh", {"-c", "IFS= read -r value"}, directory.path()));
+            QElapsedTimer stop; stop.start();
+            process.stop();
+            QVERIFY2(stop.elapsed() < 300, "Stopping a newly created PTY must not wait synchronously for the child");
+            QVERIFY(!process.isRunning());
+        }
+        QCOMPARE(finished.count(), 8);
+        QTest::qWait(100); // Late child exits must not finish or corrupt a later run.
+        QCOMPARE(finished.count(), 8);
+#endif
+    }
+
+    void localConnectionUsesTheSharedWorkspace()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX fixture only; Windows basic PowerShell transport is not exercised here");
+#else
+        using namespace noxshell; using namespace noxshell::ui;
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        QFile file(directory.filePath("edit-local.txt")); QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("local editor fixture\n"); file.close();
+        MemoryCredentialStore credentials;
+        MainWindow window(directory.filePath("local-workspace.sqlite"), nullptr, &credentials);
+        window.resize(1300, 850); window.show();
+        auto *workspace = window.findChild<TerminalWorkspace *>(); QVERIFY(workspace);
+        ServerProfile options;
+        options.remoteShell = "/bin/sh"; options.localShellArguments = {"-c", "printf 'local-ready\\n'; while IFS= read -r value; do case \"$value\" in ping) printf 'local-pong\\n';; quit) exit 7;; esac; done"};
+        options.localDirectory = directory.path();
+        workspace->openLocalTerminal(true, options);
+        QCOMPARE(workspace->sessionCount(), 1); QCOMPARE(workspace->activePaneCount(), 1);
+        auto *session = workspace->findChild<SshSession *>(); QVERIFY(session);
+        QTRY_VERIFY(session->isConnected());
+        QCOMPARE(session->profile().connectionMode, ConnectionMode::Local);
+        QCOMPARE(session->profile().os, local::profile().os);
+        auto *panel = workspace->findChild<TerminalPanel *>(); QVERIFY(panel);
+        auto *view = panel->findChild<TerminalView *>(); QVERIFY(view);
+        auto *files = workspace->findChild<FilePanel *>(); QVERIFY(files);
+        auto *modes = workspace->findChild<QTabBar *>(QStringLiteral("terminalModeTabs"));
+        QVERIFY(modes); QCOMPARE(modes->count(), 2);
+        modes->setCurrentIndex(1); QVERIFY(workspace->findChild<AgentPanel *>());
+        modes->setCurrentIndex(0); // Lazy Agent UI, never launch a real CLI.
+        QTRY_VERIFY(view->plainText().contains("local-ready"));
+        QTest::keyClicks(view, "ping"); QTest::keyClick(view, Qt::Key_Return);
+        QTRY_VERIFY(view->plainText().contains("local-pong"));
+        auto *tree = files->findChild<QTreeWidget *>("remoteFileTree"); QVERIFY(tree);
+        QTRY_COMPARE(files->currentPath(), directory.path());
+        const auto findFile = [tree]() -> QTreeWidgetItem * {
+            for (int i = 0; i < tree->topLevelItemCount(); ++i)
+                if (tree->topLevelItem(i)->text(0) == "edit-local.txt") return tree->topLevelItem(i);
+            return nullptr;
+        };
+        QTRY_VERIFY(findFile());
+        tree->itemDoubleClicked(findFile(), 0);
+        QTRY_VERIFY(workspace->findChild<RemoteFileEditor *>());
+        auto *editor = workspace->findChild<RemoteFileEditor *>();
+        auto *text = editor->findChild<QPlainTextEdit *>(); QVERIFY(text);
+        QTRY_COMPARE(text->toPlainText(), QStringLiteral("local editor fixture\n"));
+        auto *rail = window.findChild<QWidget *>("monitorRail"); QVERIFY(rail);
+        QVERIFY(!rail->isHidden());
+        const auto capture = qEnvironmentVariable("NOXSHELL_LOCAL_CONNECTION_CAPTURE");
+        if (!capture.isEmpty()) {
+            QTest::qWait(250);
+            session->requestMetrics();
+            QTRY_VERIFY_WITH_TIMEOUT(session->lastMetricSample().has_value(), 4000);
+            QVERIFY(window.grab().save(capture));
+        }
+        QCOMPARE(workspace->findChildren<TcpLatencyProbe *>().size(), 0);
+        QCOMPARE(credentials.loadCalls, 0);
+        // This is a real pane: splitting uses another local transport, not SSH.
+        workspace->splitActivePane(Qt::Horizontal);
+        QCOMPARE(workspace->activePaneCount(), 2);
+        QTRY_COMPARE(workspace->findChildren<SshSession *>().size(), 2);
+        for (auto *source : workspace->findChildren<SshSession *>()) {
+            QTRY_VERIFY(source->isConnected());
+            QCOMPARE(source->profile().connectionMode, ConnectionMode::Local);
+            QCOMPARE(source->profile().localDirectory, directory.path());
+        }
+        const auto confirm = AppSettings::value("tabs/confirmClose");
+        const auto restore = qScopeGuard([&] {AppSettings::instance()->setValue("tabs/confirmClose", confirm);});
+        AppSettings::instance()->setValue("tabs/confirmClose", true);
+        QTimer::singleShot(0, [] {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()); QVERIFY(dialog);
+            QCOMPARE(dialog->defaultButton(), dialog->button(QMessageBox::Cancel));
+            dialog->button(QMessageBox::Cancel)->click();
+        });
+        workspace->sessionTabs()->tabCloseRequested(0);
+        QCOMPARE(workspace->sessionCount(), 1); QVERIFY(session->isConnected());
+        AppSettings::instance()->setValue("tabs/confirmClose", false);
+        workspace->sessionTabs()->tabCloseRequested(0);
+        QCOMPARE(workspace->sessionCount(), 0); QVERIFY(!session->isConnected());
+#endif
+    }
+
+    void localConnectionFileOperationsAndCancellationAreBounded()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX fixture only");
+#else
+        using namespace noxshell;
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        MemoryCredentialStore credentials; SshSession session(nullptr, &credentials);
+        auto profile = local::profile(); profile.remoteShell = "/bin/sh";
+        profile.localShellArguments = {"-c", "printf 'fixture-ready\\n'; IFS= read -r value"};
+        profile.localDirectory = directory.path();
+        QSignalSpy ssh(&session, &SshSession::connectRequested), passwords(&session, &SshSession::passwordRequired);
+        session.connectTo(profile); QTRY_VERIFY(session.isConnected());
+        QSignalSpy written(&session, &SshSession::remoteFileWritten), read(&session, &SshSession::remoteFileRead);
+        QSignalSpy failed(&session, &SshSession::remoteFileWriteFailed), operations(&session, &SshSession::fileOperationFinished);
+        const auto path = directory.filePath("local.txt");
+        session.writeFile(path, "original", false); QTRY_COMPARE(written.count(), 1);
+        session.readFile(path); QTRY_COMPARE(read.count(), 1);
+        QCOMPARE(read.last()[2].toByteArray(), QByteArray("original"));
+        session.writeFile(path, "forbidden", false); QTRY_COMPARE(failed.count(), 1);
+        session.createDirectory(directory.filePath("empty")); QTRY_COMPARE(operations.count(), 1);
+        session.renamePath(path, directory.filePath("renamed.txt")); QTRY_COMPARE(operations.count(), 2);
+        session.uploadFile(directory.filePath("renamed.txt"), directory.filePath("copied.txt"));
+        QTRY_COMPARE(operations.count(), 3);
+        QFile copied(directory.filePath("copied.txt")); QVERIFY(copied.open(QIODevice::ReadOnly));
+        QCOMPARE(copied.readAll(), QByteArray("original")); copied.close();
+        // Use the real temporary path: deletion intentionally refuses symlink
+        // parents such as macOS /var -> /private/var.
+        session.removePath(QFileInfo(directory.filePath("empty")).canonicalFilePath(), true); QTRY_COMPARE(operations.count(), 4);
+        QVERIFY(!QFileInfo::exists(directory.filePath("empty")));
+        QVERIFY(QFile::link(directory.filePath("renamed.txt"), directory.filePath("link")));
+        session.writeFile(directory.filePath("link"), "no-link-write"); QTRY_COMPARE(failed.count(), 2);
+        QSignalSpy samples(&session, &SshSession::metricSampleReceived);
+        session.requestMetrics(); QTRY_COMPARE_WITH_TIMEOUT(samples.count(), 1, 4000);
+        auto sample = qvariant_cast<MetricSample>(samples.last()[0]);
+        QVERIFY(sample.memoryTotalBytes > 0); QVERIFY(sample.uptimeSeconds > 0);
+        session.requestMetrics(); QTRY_COMPARE_WITH_TIMEOUT(samples.count(), 2, 4000);
+        QVERIFY(qvariant_cast<MetricSample>(samples.last()[0]).cpuReady);
+        // Cancellation never commits a partially copied file over an existing one.
+        QFile big(directory.filePath("large")); QVERIFY(big.open(QIODevice::WriteOnly));
+        big.write(QByteArray(128 * 1024, 'x')); big.close();
+        session.setTransferRateLimit(1024);
+        QSignalSpy tasks(&session, &SshSession::transferTaskChanged);
+        session.uploadFile(big.fileName(), copied.fileName());
+        QTRY_VERIFY(!tasks.isEmpty());
+        const auto task = qvariant_cast<FileTransferTask>(tasks.last()[0]);
+        session.cancelTransfer(task.id);
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            for (const auto &args : tasks)
+                if (qvariant_cast<FileTransferTask>(args[0]).state == TransferState::Canceled) return true;
+            return false;
+        }(), 2500);
+        QVERIFY(copied.open(QIODevice::ReadOnly)); QCOMPARE(copied.readAll(), QByteArray("original")); copied.close();
+        // Put another throttled copy ahead of the write, so cancellation is deterministic.
+        session.uploadFile(big.fileName(), directory.filePath("cancel-before-write"));
+        session.writeFile(directory.filePath("stale"), "must-not-commit");
+        session.disconnectFromHost();
+        QTest::qWait(80);
+        QVERIFY(!QFileInfo::exists(directory.filePath("stale")));
+        QCOMPARE(ssh.count(), 0); QCOMPARE(passwords.count(), 0); QCOMPARE(credentials.loadCalls, 0);
+#endif
     }
 
     void localAgentPtyAndMcpBridgeStayInTheCurrentPane()
@@ -3320,8 +3836,7 @@ private slots:
         QVERIFY(addButton->menu());
         QVERIFY(sidebar.findChild<QAction *>(QStringLiteral("hostAddSshAction")));
         QVERIFY(sidebar.findChild<QAction *>(QStringLiteral("hostAddRdpAction")));
-        QCOMPARE(search->geometry().y(), addButton->geometry().y());
-        QVERIFY(addButton->geometry().x() > search->geometry().x());
+        QVERIFY(addButton->mapTo(&sidebar, QPoint{}).y() < search->mapTo(&sidebar, QPoint{}).y());
         auto *hostItem = tree->topLevelItem(0)->child(0);
         QCOMPARE(tree->columnCount(), 7);
         QVERIFY(!tree->isHeaderHidden());
@@ -3364,6 +3879,22 @@ private slots:
         QVERIFY(sidebar.findChild<QAction *>(QStringLiteral("hostRenameGroupAction")));
         QVERIFY(sidebar.findChild<QAction *>(QStringLiteral("hostDeleteGroupAction")));
         QVERIFY(sidebar.findChild<QMenu *>(QStringLiteral("hostMoveGroupMenu")));
+        auto *groups = sidebar.findChild<QComboBox *>(QStringLiteral("hostGroupFilter"));
+        auto *summary = sidebar.findChild<QLabel *>(QStringLiteral("hostSummary"));
+        QVERIFY(groups && summary);
+        groups->setCurrentIndex(groups->findData(QStringLiteral("生产环境")));
+        QVERIFY(tree->topLevelItem(1)->isHidden());
+        QVERIFY(summary->text().contains(QStringLiteral("0 / 1")));
+        groups->setCurrentIndex(groups->findData(QStringLiteral("测试环境")));
+        QVERIFY(!tree->topLevelItem(1)->isHidden());
+        search->setText(QStringLiteral("not-a-host"));
+        QVERIFY(tree->topLevelItem(1)->isHidden());
+        search->clear();
+        QVERIFY(!tree->topLevelItem(1)->isHidden());
+        sidebar.renameGroup(QStringLiteral("测试环境"), QStringLiteral("新测试环境"));
+        QCOMPARE(groups->currentIndex(), 0);
+        QVERIFY(groups->findData(QStringLiteral("测试环境")) < 0);
+        QVERIFY(groups->findData(QStringLiteral("新测试环境")) > 0);
     }
 
     void ungroupedHostsStayAtSidebarTopLevel()
@@ -3638,7 +4169,7 @@ private slots:
         QCOMPARE(viewStack->currentWidget(), recentPage);
         auto *tabToolbar = workspace.findChild<QWidget *>(QStringLiteral("terminalTabToolbar"));
         QVERIFY(tabToolbar);
-        QVERIFY(tabToolbar->isHidden());
+        QVERIFY(!tabToolbar->isHidden());
 
         noxshell::ServerProfile first;
         first.id = QStringLiteral("tab-context-first");
@@ -3677,9 +4208,9 @@ private slots:
         QVERIFY(!tabToolbar->isHidden());
         auto *tabToolbarLayout = qobject_cast<QHBoxLayout *>(tabToolbar->layout());
         QVERIFY(tabToolbarLayout);
-        QCOMPARE(tabToolbarLayout->indexOf(tabs), 0);
-        QCOMPARE(tabToolbarLayout->count(), 1);
-        QCOMPARE(tabToolbarLayout->stretch(0), 1);
+        QCOMPARE(tabToolbarLayout->indexOf(tabs), 1);
+        QCOMPARE(tabToolbarLayout->count(), 2);
+        QCOMPARE(tabToolbarLayout->stretch(1), 1);
         QVERIFY(tabs->sizeHint().width() >= 100);
         tabToolbarLayout->activate();
         QVERIFY(tabs->width() >= 100);
@@ -3719,10 +4250,10 @@ private slots:
         firstOutput->feedText(QStringLiteral("first-session-buffer"));
         secondOutput->feedText(QStringLiteral("second-session-buffer"));
 
-        newTabButton->click();
+        workspace.findChild<QToolButton *>(QStringLiteral("connectionManagerTab"))->click();
         QCOMPARE(viewStack->currentWidget(), recentPage);
         QCOMPARE(tabs->count(), 2);
-        QCOMPARE(homeTabs->currentIndex(), 1);
+        QCOMPARE(homeTabs->currentIndex(), 0);
         tabs->tabBarClicked(1);
         QCOMPARE(viewStack->currentWidget(), sessionsPage);
         QCOMPARE(tabs->currentIndex(), 1);
@@ -6173,6 +6704,33 @@ private slots:
         QCOMPARE(firstGrid.count(), 0);
         QCOMPARE(secondGrid.count(), 0);
         QVERIFY(capture(QStringLiteral("restored")));
+        // Terminal and editor zoom share the same reversible group layout.
+        auto *terminalExpand = first->findChild<QToolButton *>("terminalPaneExpandButton");
+        auto *editorExpand = firstEditor->findChild<QToolButton *>("remoteFileEditorExpandButton");
+        QVERIFY(terminalExpand && editorExpand);
+        QTest::mouseClick(terminalExpand, Qt::LeftButton);
+        QTRY_VERIFY(terminalExpand->isChecked());
+        QVERIFY(second->isHidden()); QVERIFY(firstEditor->isHidden());
+        QVERIFY(firstFiles->parentWidget()->isHidden());
+        QTRY_VERIFY(firstTerminal->width() > window.width() * 0.8);
+        QVERIFY(capture(QStringLiteral("terminal-zoom")));
+        QTest::mouseClick(terminalExpand, Qt::LeftButton);
+        QTRY_VERIFY(firstEditor->isVisible()); QVERIFY(second->isVisible());
+        QTRY_COMPARE(rootSplit->sizes(), rootSizes);
+        QTRY_COMPARE(editorSplit->sizes(), editorSizes);
+        QTest::mouseClick(editorExpand, Qt::LeftButton);
+        QTRY_VERIFY(editorExpand->isChecked());
+        QVERIFY(second->isHidden()); QVERIFY(leftWorkspace->isHidden());
+        QTRY_VERIFY(firstEditor->width() > window.width() * 0.85);
+        QCOMPARE(firstText->toPlainText(), draft); QCOMPARE(firstTabs->count(), 2);
+        QVERIFY(capture(QStringLiteral("editor-zoom")));
+        QTest::mouseClick(editorExpand, Qt::LeftButton);
+        QTRY_VERIFY(leftWorkspace->isVisible()); QVERIFY(second->isVisible());
+        QTRY_COMPARE(rootSplit->sizes(), rootSizes);
+        QTRY_COMPARE(editorSplit->sizes(), editorSizes);
+        QTRY_COMPARE(terminalFileSplit->sizes(), fileSizes);
+        QCOMPARE(firstText->toPlainText(), draft);
+        QCOMPARE(firstConnection.count(), 0); QCOMPARE(secondConnection.count(), 0);
         QTest::mouseClick(expand, Qt::LeftButton);
         QTest::mouseClick(closeFiles, Qt::LeftButton);
         QTRY_VERIFY(firstFiles->isHidden() || !firstFiles->isVisible());
@@ -6199,8 +6757,11 @@ private slots:
         QCOMPARE(secondWrites.count(), 0);
         firstTabs->tabCloseRequested(0);
         QCOMPARE(firstTabs->count(), 1);
+        QTest::mouseClick(editorExpand, Qt::LeftButton);
+        QVERIFY(editorExpand->isChecked()); QVERIFY(second->isHidden());
         firstTabs->tabCloseRequested(0);
         QTRY_VERIFY(firstEditor.isNull());
+        QTRY_VERIFY(second->isVisible()); QVERIFY(leftWorkspace->isVisible());
         QTRY_COMPARE(editorSplit->count(), 1);
         QTRY_COMPARE(leftWorkspace->width(), editorSplit->width());
         // Reopen restores the user's horizontal ratio, without new windows.
@@ -6720,6 +7281,62 @@ private slots:
         }(), 1000);
     }
 
+    void recursiveDeletionIsBoundedAndDoesNotFollowLinks()
+    {
+        using namespace noxshell::removal;
+        for (const auto &path : {QString{}, QString("/"), QString("/root"), QString("/var"), QString("/Users/person"),
+                                 QString("/home/person"), QString("/var/www/../www"), QString("relative")}) QVERIFY(!allowedPath(path));
+        QVERIFY(allowedPath("/var/www/.stage"));
+        Backend io; bool canceled = false; QStringList deleted;
+        io.canceled = [&] {return canceled;};
+        io.stat = [](const QString &path, Node &node) -> QString {
+            node.directory = path != "/safe/tree/hidden" && path != "/safe/tree/link";
+            node.link = path == "/safe/tree/link"; node.identity = path; node.volume = "one"; return {};
+        };
+        io.list = [](const QString &path, QStringList &names, int) -> QString {
+            if (path == "/safe/tree") names = {"hidden", "link", "empty"};
+            return {};
+        };
+        io.erase = [&](const Node &node) -> QString {deleted.append(node.path); return {};};
+        QVERIFY(run("/safe/tree", true, io).isEmpty());
+        QCOMPARE(deleted, QStringList({"/safe/tree/hidden", "/safe/tree/link", "/safe/tree/empty", "/safe/tree"}));
+        deleted.clear();
+        QVERIFY(run("/safe/tree", true, io, 2).contains(QStringLiteral("限制"))); QVERIFY(deleted.isEmpty());
+        QVERIFY(run("/safe/tree", true, io, 100, 0).contains(QStringLiteral("限制"))); QVERIFY(deleted.isEmpty());
+        canceled = true; QVERIFY(run("/safe/tree", true, io).contains(QStringLiteral("取消"))); QVERIFY(deleted.isEmpty());
+        canceled = false;
+        io.erase = [&](const Node &node) -> QString {deleted.append(node.path); canceled = true; return {};};
+        QVERIFY(run("/safe/tree", true, io).contains(QStringLiteral("已删除 1 项"))); QCOMPARE(deleted.size(), 1);
+        deleted.clear(); canceled = false;
+        io.stat = [](const QString &path, Node &node) -> QString {node.directory = true; node.link = path == "/safe"; return {};};
+        QVERIFY(run("/safe/tree", true, io).contains(QStringLiteral("父路径"))); QVERIFY(deleted.isEmpty());
+    }
+
+    void localRecursiveDeleteKeepsExternalSymlinkTarget()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX symlink fixture");
+#else
+        QTemporaryDir temporary; QVERIFY(temporary.isValid());
+        const auto base = QFileInfo(temporary.path()).canonicalFilePath();
+        const auto root = base + "/.stage";
+        QVERIFY(QDir().mkpath(root + "/nested/empty"));
+        QFile outside(base + "/keep"); QVERIFY(outside.open(QIODevice::WriteOnly)); outside.write("keep"); outside.close();
+        QFile inside(root + "/nested/.hidden"); QVERIFY(inside.open(QIODevice::WriteOnly)); inside.write("delete"); inside.close();
+        QVERIFY(QFile::link(outside.fileName(), root + "/link"));
+        QVERIFY(QFile::link(base, root + "/directory-link"));
+        auto active = std::make_shared<std::atomic_bool>(true);
+        auto cancel = std::make_shared<std::atomic_bool>(true);
+        cancel->store(false);
+        QVERIFY(noxshell::local::remove(root, true, active, cancel).error.contains(QStringLiteral("取消")));
+        QVERIFY(QFileInfo::exists(inside.fileName()));
+        cancel->store(true);
+        const auto result = noxshell::local::remove(root, true, active, cancel);
+        QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+        QVERIFY(!QFileInfo::exists(root)); QVERIFY(outside.open(QIODevice::ReadOnly)); QCOMPARE(outside.readAll(), QByteArray("keep"));
+#endif
+    }
+
     void filePanelDeletesMultipleSelectedEntries()
     {
         noxshell::SshSession session(nullptr, nullptr);
@@ -6762,6 +7379,21 @@ private slots:
         for (int row = 0; row < tree->topLevelItemCount(); ++row) {
             QVERIFY(!names.contains(tree->topLevelItem(row)->text(0)));
         }
+        QTreeWidgetItem *folder = nullptr;
+        for (int row = 0; row < tree->topLevelItemCount(); ++row)
+            if (tree->topLevelItem(row)->text(0) == QStringLiteral("config")) folder = tree->topLevelItem(row);
+        QVERIFY(folder); folder->setSelected(true);
+        const auto confirmFolder = [](bool yes) {
+            auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            QVERIFY(dialog); QVERIFY(dialog->text().contains(QStringLiteral("/var/www/app/config")));
+            QVERIFY(dialog->text().contains(QStringLiteral("全部内容")));
+            dialog->button(yes ? QMessageBox::Yes : QMessageBox::No)->click();
+        };
+        QTimer::singleShot(0, [&] {confirmFolder(false);}); removeAction->trigger();
+        QCOMPARE(operationSpy.count(), 3); QCOMPARE(tree->topLevelItemCount(), 5);
+        QTimer::singleShot(0, [&] {confirmFolder(true);}); removeAction->trigger();
+        QTRY_COMPARE(operationSpy.count(), 4); QTRY_COMPARE(tree->topLevelItemCount(), 4);
+        QTRY_VERIFY(!panel.findChild<QProgressDialog *>("fileRemovalProgress"));
     }
 
     void demoSftpOperationsMutateAndTransferFiles()
@@ -6838,8 +7470,8 @@ private slots:
         QVERIFY(failureSpy.isEmpty());
 
         session.removePath(base + QStringLiteral("/config"), true);
-        QTRY_COMPARE_WITH_TIMEOUT(failureSpy.count(), 1, 1000);
-        QVERIFY(failureSpy.last().at(2).toString().contains(QStringLiteral("空目录")));
+        QTRY_COMPARE_WITH_TIMEOUT(operationSpy.count(), 8, 1000);
+        QVERIFY(failureSpy.isEmpty());
     }
 
     void demoSftpRejectsRepeatedDeleteOfTheSameEntry()
@@ -6869,6 +7501,186 @@ private slots:
         QVERIFY(std::none_of(entries.cbegin(), entries.cend(), [&target](const noxshell::RemoteFileEntry &entry) {
             return entry.path == target;
         }));
+    }
+
+    void localOverwritePreservesPermissionsAndOwnership()
+    {
+#ifdef Q_OS_WIN
+        QSKIP("POSIX uid/gid/mode fixture; Windows ACLs are not covered");
+#else
+        using namespace noxshell;
+        QTemporaryDir directory; QVERIFY(directory.isValid());
+        const auto sourcePath = directory.filePath("source"), targetPath = directory.filePath("target");
+        QFile source(sourcePath); QVERIFY(source.open(QIODevice::WriteOnly)); source.write("replacement"); source.close();
+        QFile target(targetPath); QVERIFY(target.open(QIODevice::WriteOnly)); target.write("old"); target.close();
+        QVERIFY(target.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup | QFile::ExeGroup | QFile::ExeOther));
+        const QFileInfo before(targetPath); const auto mode = before.permissions(); const auto uid = before.ownerId(), gid = before.groupId();
+        auto active = std::make_shared<std::atomic_bool>(true);
+        QVERIFY(local::copy(sourcePath, targetPath, active, active, 0).error.isEmpty());
+        QCOMPARE(QFileInfo(targetPath).permissions(), mode);
+        QCOMPARE(QFileInfo(targetPath).ownerId(), uid); QCOMPARE(QFileInfo(targetPath).groupId(), gid);
+        QVERIFY(local::write(targetPath, "edited", true).error.isEmpty());
+        QCOMPARE(QFileInfo(targetPath).permissions(), mode);
+        QCOMPARE(QFileInfo(targetPath).ownerId(), uid); QCOMPARE(QFileInfo(targetPath).groupId(), gid);
+        QVERIFY(target.open(QIODevice::ReadOnly)); QCOMPARE(target.readAll(), QByteArray("edited"));
+#endif
+    }
+
+    void executableFilesHaveDistinctIconsAndNeverRunOnDoubleClick_data()
+    {
+        QTest::addColumn<bool>("dark");
+        QTest::newRow("light") << false; QTest::newRow("dark") << true;
+    }
+    void executableFilesHaveDistinctIconsAndNeverRunOnDoubleClick()
+    {
+        using namespace noxshell; using namespace noxshell::ui;
+        QFETCH(bool, dark);
+        const auto restore = qScopeGuard([] {applyApplicationTheme(ThemeMode::Light);});
+        applyApplicationTheme(dark ? ThemeMode::Dark : ThemeMode::Light);
+        SshSession session; FilePanel panel(&session); panel.resize(980, 500); panel.show();
+        ServerProfile profile; profile.id = "demo-executable-icons"; profile.connectionMode = ConnectionMode::Demo;
+        panel.setServer(profile); session.connectTo(profile);
+        auto *tree = panel.findChild<QTreeWidget *>("remoteFileTree"); QVERIFY(tree);
+        auto *refresh = panel.findChild<QToolButton *>("fileRefreshButton"); QVERIFY(refresh);
+        QTRY_COMPARE(tree->topLevelItemCount(), 8);
+        RemoteFileEntries entries;
+        for (const auto &name : {QStringLiteral("ipfox"), QStringLiteral("config.json"), QStringLiteral("link"), QStringLiteral("folder")}) {
+            RemoteFileEntry entry; entry.name = name; entry.path = panel.currentPath() + '/' + name;
+            entry.permissions = name == "ipfox" ? 0100751 : name == "link" ? 0120777 : name == "folder" ? 0040755 : 0100644;
+            entry.directory = name == "folder"; entry.symbolicLink = name == "link"; entries.append(entry);
+        }
+        const auto show = [&] {refresh->click(); session.directoryListed(panel.currentPath(), entries);};
+        const auto item = [tree](const QString &name) -> QTreeWidgetItem * {
+            for (int i = 0; i < tree->topLevelItemCount(); ++i) if (tree->topLevelItem(i)->text(0) == name) return tree->topLevelItem(i);
+            return nullptr;
+        };
+        show(); QCOMPARE(tree->topLevelItemCount(), 4);
+        auto *executable = item("ipfox"); QVERIFY(executable);
+        QCOMPARE(executable->text(2), QStringLiteral("可执行文件"));
+        QVERIFY(executable->toolTip(0).contains(QStringLiteral("双击不会执行")));
+        const auto executableImage = executable->icon(0).pixmap(16, 16).toImage();
+        QVERIFY(!executableImage.isNull());
+        QVERIFY(executableImage != item("config.json")->icon(0).pixmap(16, 16).toImage());
+        QCOMPARE(item("link")->text(2), QStringLiteral("符号链接"));
+        QCOMPARE(item("folder")->text(2), QStringLiteral("文件夹"));
+        QSignalSpy opened(&panel, &FilePanel::fileOpenRequested), executed(&session, &SshSession::executeRequested);
+        tree->itemDoubleClicked(executable, 0);
+        QCOMPARE(opened.count(), 1); QCOMPARE(opened.last()[0].toString(), entries.first().path);
+        QCOMPARE(executed.count(), 0);
+        entries[0].permissions = 0100644; show();
+        QCOMPARE(item("ipfox")->text(2), QStringLiteral("文件"));
+        QVERIFY(item("ipfox")->icon(0).pixmap(16, 16).toImage() != executableImage);
+    }
+
+    void droppedFoldersPreserveStructureAndSkipLinks()
+    {
+        QTemporaryDir local;
+        QVERIFY(local.isValid());
+        const auto root = local.filePath(QStringLiteral("项目 空格"));
+        QVERIFY(QDir().mkpath(root + QStringLiteral("/子目录/空目录")));
+        const QStringList relativeFiles{QStringLiteral("first.txt"), QStringLiteral(".hidden"), QStringLiteral("子目录/中文.txt")};
+        for (const auto &relative : relativeFiles) {
+            QFile file(root + QLatin1Char('/') + relative);
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write("folder upload"), qint64{13});
+        }
+        QVERIFY(QFile::link(root, root + QStringLiteral("/cycle")));
+        QVERIFY(QFile::link(root + QStringLiteral("/first.txt"), root + QStringLiteral("/file-link")));
+        noxshell::SshSession session(nullptr, nullptr);
+        noxshell::ui::FilePanel panel(&session);
+        panel.resize(1000, 700);
+        panel.show();
+        noxshell::ServerProfile profile;
+        profile.id = QStringLiteral("demo-folder-drop");
+        profile.connectionMode = noxshell::ConnectionMode::Demo;
+        panel.setServer(profile);
+        session.connectTo(profile);
+        auto *tree = panel.findChild<QTreeWidget *>(QStringLiteral("remoteFileTree"));
+        QVERIFY(tree);
+        QTRY_VERIFY(session.isConnected());
+        QTRY_COMPARE(tree->topLevelItemCount(), 8);
+        QSignalSpy finished(&session, &noxshell::SshSession::fileOperationFinished);
+        QSignalSpy tasks(&session, &noxshell::SshSession::transferTaskChanged);
+        const auto drop = [tree](const QString &path) {
+            QTRY_VERIFY(tree->isEnabled());
+            if (auto *popup = QApplication::activePopupWidget()) popup->hide();
+            QMimeData mime;
+            mime.setUrls({QUrl::fromLocalFile(path)});
+            QDragEnterEvent enter(QPoint(10, 10), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(tree->viewport(), &enter);
+            QVERIFY(enter.isAccepted());
+            QDropEvent event(QPointF(tree->viewport()->width() - 4, tree->viewport()->height() - 4),
+                Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(tree->viewport(), &event);
+            QVERIFY(event.isAccepted());
+        };
+        drop(root + QLatin1Char('/'));
+        const auto base = QStringLiteral("/var/www/app/项目 空格");
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            return std::any_of(finished.cbegin(), finished.cend(), [&](const auto &args) {
+                return qvariant_cast<noxshell::RemoteFileOperation>(args[0]) == noxshell::RemoteFileOperation::MakeDirectory
+                    && args[1].toString() == base + QStringLiteral("/子目录/空目录");
+            });
+        }(), 4000);
+        QTRY_VERIFY_WITH_TIMEOUT(panel.findChild<QProgressDialog *>(QStringLiteral("directoryUploadPreparation")) == nullptr, 4000);
+        QSet<QString> uploaded;
+        for (const auto &args : tasks) {
+            const auto task = qvariant_cast<noxshell::FileTransferTask>(args[0]);
+            uploaded.insert(task.remotePath);
+        }
+        QSet<QString> expected;
+        for (const auto &relative : relativeFiles) expected.insert(base + QLatin1Char('/') + relative);
+        QCOMPARE(uploaded, expected);
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            QSet<QString> complete;
+            for (const auto &args : tasks) {
+                const auto task = qvariant_cast<noxshell::FileTransferTask>(args[0]);
+                if (task.state == noxshell::TransferState::Completed) complete.insert(task.remotePath);
+            }
+            return complete == expected;
+        }(), 4000);
+        // Merge existing directories but respect the existing skip policy for files.
+        const auto oldPolicy = noxshell::AppSettings::value(QStringLiteral("files/overwrite"));
+        const auto restorePolicy = qScopeGuard([&] { noxshell::AppSettings::instance()->setValue(QStringLiteral("files/overwrite"), oldPolicy); });
+        noxshell::AppSettings::instance()->setValue(QStringLiteral("files/overwrite"), QStringLiteral("skip"));
+        tasks.clear();
+        drop(root);
+        QTRY_VERIFY(panel.findChild<QProgressDialog *>(QStringLiteral("directoryUploadPreparation")) == nullptr);
+        QCOMPARE(tasks.count(), 0);
+        // "No to all" applies to the entire folder tree, not just one scan slice.
+        noxshell::AppSettings::instance()->setValue(QStringLiteral("files/overwrite"), QStringLiteral("ask"));
+        int prompts = 0;
+        QTimer answer;
+        connect(&answer, &QTimer::timeout, &panel, [&] {
+            if (auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                ++prompts;
+                dialog->button(QMessageBox::NoToAll)->click();
+            }
+        });
+        answer.start(5);
+        drop(root);
+        QTRY_VERIFY(panel.findChild<QProgressDialog *>(QStringLiteral("directoryUploadPreparation")) == nullptr);
+        answer.stop();
+        QCOMPARE(prompts, 1);
+        QCOMPARE(tasks.count(), 0);
+        // A remote file with the same root name must not be replaced by a directory.
+        const auto conflict = local.filePath(QStringLiteral("README.md"));
+        QVERIFY(QDir().mkpath(conflict));
+        drop(conflict);
+        QTRY_VERIFY(panel.findChild<QProgressDialog *>(QStringLiteral("directoryUploadPreparation")) == nullptr);
+        QCOMPARE(tasks.count(), 0);
+        // Cancel before the first listing completes: no child files are queued.
+        drop(root);
+        auto *preparation = panel.findChild<QProgressDialog *>(QStringLiteral("directoryUploadPreparation"));
+        QVERIFY(preparation);
+        preparation->canceled();
+        QTest::qWait(120);
+        QCOMPARE(tasks.count(), 0);
+        // Connection loss also invalidates late callbacks and pending slices.
+        drop(root);
+        session.disconnectFromHost();
+        QTest::qWait(120);
+        QCOMPARE(tasks.count(), 0);
     }
 
     void transferQueueShowsNewestFirstWithoutReorderingUpdates()
@@ -7130,25 +7942,25 @@ private slots:
         if (QApplication::platformName() == QStringLiteral("cocoa"))
             QSKIP("Qt titlebar fallback; Cocoa titlebar is tested separately");
         QTemporaryDir directory;
-        QVERIFY(directory.isValid());
         MemoryCredentialStore credentials;
         noxshell::ui::MainWindow window(directory.filePath(QStringLiteral("shortcuts.sqlite")), nullptr, &credentials);
         window.show();
         QTest::qWait(30);
         auto *workspace = window.findChild<noxshell::ui::TerminalWorkspace *>();
         auto *home = window.findChild<QTabWidget *>(QStringLiteral("connectionHomeTabs"));
-        auto *button = window.findChild<QToolButton *>(QStringLiteral("newConnectionButton"));
-        auto *monitor = window.findChild<QWidget *>(QStringLiteral("monitorRail"));
-        auto *monitorToggle = window.findChild<QToolButton *>(QStringLiteral("monitorToggleButton"));
-        QVERIFY(workspace && home && button && monitor && monitorToggle);
-        QVERIFY(monitor->isHidden());
-        QVERIFY(button->geometry().right() < monitorToggle->geometry().left());
-        QVERIFY(!button->icon().isNull());
-        auto *menu = button->menu();
-        QVERIFY(menu);
-        QCOMPARE(menu->actions().size(), 2);
-        QCOMPARE(menu->actions().at(0)->text(), QStringLiteral("凭据管理"));
-        QCOMPARE(menu->actions().at(1)->text(), QStringLiteral("服务器管理"));
+        auto *management = window.findChild<QToolButton *>(QStringLiteral("connectionManagerTab"));
+        auto *plus = window.findChild<QToolButton *>(QStringLiteral("terminalNewTabButton"));
+        QVERIFY(workspace && home && management && plus);
+        QVERIFY(management->isVisible());
+        QVERIFY(management->isChecked());
+        QCOMPARE(management->toolButtonStyle(), Qt::ToolButtonIconOnly);
+        QVERIFY(!management->icon().isNull());
+        QCOMPARE(management->size(), QSize(32, 28));
+        QCOMPARE(management->accessibleName(), QStringLiteral("连接管理"));
+        QVERIFY(management->toolTip().contains(QStringLiteral("服务器")));
+        QCOMPARE(plus->menu()->actions().size(), 2);
+        QCOMPARE(plus->menu()->actions().first()->text(), QStringLiteral("本地终端"));
+        QCOMPARE(plus->menu()->actions().last()->text(), QStringLiteral("连接服务器…"));
 
         noxshell::ServerProfile profile;
         profile.id = QStringLiteral("shortcut-session");
@@ -7156,47 +7968,35 @@ private slots:
         profile.connectionMode = noxshell::ConnectionMode::Demo;
         workspace->openOrActivate(profile, false);
         auto *session = workspace->findChild<noxshell::SshSession *>();
-        QVERIFY(session);
         auto *terminal = workspace->findChild<noxshell::ui::TerminalView *>();
-        QVERIFY(terminal);
+        QVERIFY(session && terminal);
         terminal->feedText(QStringLiteral("preserved-through-management"));
         QSignalSpy closed(workspace, &noxshell::ui::TerminalWorkspace::sessionClosed);
-        menu->actions().at(0)->trigger();
+        management->click();
         QVERIFY(workspace->isHomePageVisible());
-        QCOMPARE(home->currentIndex(), 2);
-        QVERIFY(workspace->activateExisting(profile.id));
-        QVERIFY(!workspace->isHomePageVisible());
-        menu->actions().at(1)->trigger();
-        QVERIFY(workspace->isHomePageVisible());
+        QVERIFY(management->isChecked());
+        QCOMPARE(home->currentIndex(), 0);
+        management->click();
+        QVERIFY(management->isChecked());
+        workspace->showCredentialManager();
         QCOMPARE(home->currentIndex(), 1);
+        QVERIFY(workspace->activateExisting(profile.id));
+        QVERIFY(!management->isChecked());
         QCOMPARE(workspace->sessionCount(), 1);
         QVERIFY(closed.isEmpty());
         QCOMPARE(workspace->findChild<noxshell::SshSession *>(), session);
         QVERIFY(terminal->plainText().contains(QStringLiteral("preserved-through-management")));
 
-        // Hovering must expose both actions without grabbing the plus button.
-        QTest::mouseMove(&window, QPoint(window.width() / 2, window.height() / 2));
-        QTest::mouseMove(button, button->rect().center());
-        QTRY_VERIFY_WITH_TIMEOUT(menu->isVisible(), 1000);
-        const auto screenshots = qEnvironmentVariable("NOXSHELL_SHORTCUT_SCREENSHOT_DIR");
-        if (!screenshots.isEmpty()) {
-            QVERIFY(window.grab().save(QDir(screenshots).filePath(QStringLiteral("shortcuts.png"))));
-            QVERIFY(menu->grab().save(QDir(screenshots).filePath(QStringLiteral("shortcuts-menu.png"))));
-        }
         bool opened = false;
         QTimer responder;
         connect(&responder, &QTimer::timeout, &window, [&] {
-            auto *dialog = window.findChild<noxshell::ui::ServerDialog *>();
-            if (!dialog || !dialog->isVisible()) return;
-            opened = true;
-            dialog->reject();
+            auto *dialog = window.findChild<QInputDialog *>();
+            if (dialog && dialog->isVisible()) { opened = true; dialog->reject(); }
         });
         responder.start(10);
-        QTest::mouseClick(button, Qt::LeftButton);
+        plus->menu()->actions().last()->trigger();
         QVERIFY(opened);
-        QVERIFY(!menu->isVisible());
         QCOMPARE(workspace->sessionCount(), 1);
-        QVERIFY(monitor->isHidden());
         QCOMPARE(credentials.loadCalls, 0);
         QCOMPARE(credentials.saveCalls, 0);
     }
@@ -7218,6 +8018,7 @@ private slots:
         auto *home = window.findChild<QTabWidget *>(QStringLiteral("connectionHomeTabs"));
         auto *monitor = window.findChild<QWidget *>(QStringLiteral("monitorRail"));
         QVERIFY(workspace && home && monitor);
+        QVERIFY(nativeProbeTitlebarControlIsCompactIcon(&window, QStringLiteral("connectionManagerTab")));
         QVERIFY(monitor->isHidden());
         QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("monitorToggleButton")));
         QVERIFY(monitor->isVisible());
@@ -7230,29 +8031,30 @@ private slots:
         workspace->openOrActivate(profile, false);
         auto *session = workspace->findChild<noxshell::SshSession *>();
         QVERIFY(session);
-        QVERIFY(nativeProbeTitlebarHover(&window));
+        QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("newConnectionButton")));
         QTRY_VERIFY_WITH_TIMEOUT(nativeProbeTitlebarMenuVisible(&window), 1000);
-        QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("credentialManagerAction")));
+        QCOMPARE(nativeProbeTitlebarControlTitle(&window, QStringLiteral("localTerminalAction")), QStringLiteral("本地终端"));
+        workspace->showCredentialManager();
         QVERIFY(workspace->isHomePageVisible());
-        QCOMPARE(home->currentIndex(), 2);
-        QVERIFY(!nativeProbeTitlebarMenuVisible(&window));
-        QVERIFY(workspace->activateExisting(profile.id));
-        QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("serverManagerAction")));
         QCOMPARE(home->currentIndex(), 1);
+        QVERIFY(workspace->activateExisting(profile.id));
+        QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("connectionManagerTab")));
+        QVERIFY(nativeProbeTitlebarControlIsCompactIcon(&window, QStringLiteral("connectionManagerTab")));
+        QCOMPARE(home->currentIndex(), 0);
         QVERIFY(workspace->isHomePageVisible());
         QCOMPARE(workspace->sessionCount(), 1);
         QCOMPARE(workspace->findChild<noxshell::SshSession *>(), session);
 
-        QVERIFY(nativeProbeTitlebarHover(&window));
+        QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("newConnectionButton")));
         QTRY_VERIFY_WITH_TIMEOUT(nativeProbeTitlebarMenuVisible(&window), 1000);
         bool opened = false;
         QTimer responder;
         connect(&responder, &QTimer::timeout, &window, [&] {
-            auto *dialog = window.findChild<noxshell::ui::ServerDialog *>();
+            auto *dialog = window.findChild<QInputDialog *>();
             if (dialog && dialog->isVisible()) { opened = true; dialog->reject(); }
         });
         responder.start(10);
-        QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("newConnectionButton")));
+        QVERIFY(nativeProbeTitlebarClick(&window, QStringLiteral("openSavedConnectionAction")));
         QVERIFY(opened);
         QVERIFY(!nativeProbeTitlebarMenuVisible(&window));
         QVERIFY(monitor->isHidden());
@@ -8147,8 +8949,7 @@ private slots:
         QVERIFY(hosts);
         QCOMPARE(hosts->topLevelItemCount(), 2);
         QCOMPARE(hosts->topLevelItem(0)->childCount() + hosts->topLevelItem(1)->childCount(), 5);
-        QTRY_VERIFY_WITH_TIMEOUT(hosts->currentItem() != nullptr, 1000);
-        QVERIFY(hosts->currentItem()->parent() != nullptr);
+        QVERIFY(hosts->currentItem() == nullptr); // Startup must not select a remote host.
 
         auto *sidebar = window.findChild<noxshell::ui::HostSidebar *>(QStringLiteral("hostSidebar"));
         auto *sidebarToggle = window.findChild<QToolButton *>(QStringLiteral("sidebarToggleButton"));
@@ -8157,6 +8958,8 @@ private slots:
         auto *themeButton = window.findChild<QToolButton *>(QStringLiteral("themeModeButton"));
         auto *windowToolbar = window.findChild<QToolBar *>(QStringLiteral("windowControlsToolbar"));
         QVERIFY(sidebar);
+        sidebar->selectFirstServer(); // Explicit management selection still works.
+        QVERIFY(hosts->currentItem() && hosts->currentItem()->parent());
         QVERIFY(!sidebarToggle);
         QVERIFY(monitorToggle);
         QVERIFY(settingsButton);
@@ -8211,15 +9014,15 @@ private slots:
         QCOMPARE(window.toolBarArea(windowToolbar), Qt::TopToolBarArea);
         QVERIFY(!window.findChild<QWidget *>(QStringLiteral("topBar")));
         QVERIFY(!window.findChild<QLineEdit *>(QStringLiteral("globalSearch")));
-        QVERIFY(!sidebar->isVisible());
+        QVERIFY(sidebar->isVisible());
         QVERIFY(!monitorToggle->icon().isNull());
         auto *homeTabs = window.findChild<QTabWidget *>(QStringLiteral("connectionHomeTabs"));
         QVERIFY(homeTabs);
         QCOMPARE(homeTabs->count(), 3);
-        QCOMPARE(homeTabs->tabText(0), QStringLiteral("访问历史"));
-        QCOMPARE(homeTabs->tabText(1), QStringLiteral("服务器管理"));
-        QCOMPARE(homeTabs->tabText(2), QStringLiteral("密码管理"));
-        homeTabs->setCurrentIndex(1);
+        QVERIFY(homeTabs->tabText(0).startsWith(QStringLiteral("服务器")));
+        QCOMPARE(homeTabs->tabText(1), QStringLiteral("凭据"));
+        QCOMPARE(homeTabs->tabText(2), QStringLiteral("访问历史"));
+        homeTabs->setCurrentIndex(0);
         QVERIFY(sidebar->isVisible());
 
         auto *mainSplitter = window.findChild<QSplitter *>(QStringLiteral("mainWorkspaceSplitter"));
@@ -8271,11 +9074,11 @@ private slots:
         QCOMPARE(recentLogins->topLevelItem(0)->text(0), QStringLiteral("db-master-01"));
         QCOMPARE(recentLogins->topLevelItem(1)->text(0), QStringLiteral("prod-web-01"));
         auto *hostSearch = sidebar->findChild<QLineEdit *>(QStringLiteral("hostSearch"));
-        auto *hostAdd = sidebar->findChild<QPushButton *>(QStringLiteral("hostAddButton"));
+        auto *hostAdd = window.findChild<QPushButton *>(QStringLiteral("hostAddButton"));
         QVERIFY(hostSearch);
         QVERIFY(hostAdd);
-        QCOMPARE(hostSearch->geometry().y(), hostAdd->geometry().y());
-        QVERIFY(hostAdd->geometry().x() > hostSearch->geometry().x());
+        QVERIFY(hostAdd->mapTo(&window, QPoint{}).y() < hostSearch->mapTo(&window, QPoint{}).y());
+        QVERIFY(hostAdd->mapTo(&window, QPoint{}).x() > hostSearch->mapTo(&window, QPoint{}).x());
 
         auto *systemDetails = window.findChild<noxshell::ui::SystemDetailPanel *>(QStringLiteral("systemDetailPanel"));
         auto *detailProcesses = window.findChild<QTreeWidget *>(QStringLiteral("realtimeProcessList"));
@@ -8402,10 +9205,10 @@ private slots:
 
         auto *newTabButton = window.findChild<QToolButton *>(QStringLiteral("terminalNewTabButton"));
         QVERIFY(newTabButton);
-        QTest::mouseClick(newTabButton, Qt::LeftButton);
+        window.findChild<QToolButton *>(QStringLiteral("connectionManagerTab"))->click();
         QVERIFY(recentPage->isVisible());
         QVERIFY(sidebar->isVisible());
-        homeTabs->setCurrentIndex(0);
+        homeTabs->setCurrentIndex(2);
         QTreeWidgetItem *currentServerLogin = nullptr;
         for (int index = 0; index < recentLogins->topLevelItemCount(); ++index) {
             if (recentLogins->topLevelItem(index)->text(0) == QStringLiteral("prod-web-01")) {
@@ -8484,7 +9287,7 @@ private slots:
         QVERIFY(output->hasFocus());
 
         // 主机列表只负责选择连接：单击另一台主机不得切换当前终端或监控对象。
-        QTest::mouseClick(newTabButton, Qt::LeftButton);
+        window.findChild<QToolButton *>(QStringLiteral("connectionManagerTab"))->click();
         QVERIFY(sidebar->isVisible());
         QVERIFY(hostItemForName(QStringLiteral("db-master-01")));
         hosts->setCurrentItem(hostItemForName(QStringLiteral("db-master-01")));
@@ -8630,17 +9433,25 @@ private slots:
         QVERIFY(home->isAncestorOf(manager));
         QVERIFY(monitor->isHidden());
         QCOMPARE(home->currentIndex(), 0);
+        QVERIFY(manager->isVisible());
+        home->setCurrentIndex(2);
         QVERIFY(history->isVisible());
         QVERIFY(!manager->isVisible());
         const auto terminalWidth = workspace->width();
         const auto screenshotDir = qEnvironmentVariable("NOXSHELL_HOME_SCREENSHOT_DIR");
         const auto capture = [&](const QString &page) {
             if (screenshotDir.isEmpty()) return true;
+            QTest::qWait(40);
+#ifdef Q_OS_MACOS
+            if (QApplication::platformName() == QStringLiteral("cocoa"))
+                return nativeProbeCaptureWindow(&window, QDir(screenshotDir).filePath(
+                    QStringLiteral("home-%1-%2.png").arg(dark ? QStringLiteral("dark") : QStringLiteral("light"), page)));
+#endif
             return window.grab().save(QDir(screenshotDir).filePath(
                 QStringLiteral("home-%1-%2.png").arg(dark ? QStringLiteral("dark") : QStringLiteral("light"), page)));
         };
         QVERIFY(capture(QStringLiteral("history")));
-        QTest::mouseClick(home->tabBar(), Qt::LeftButton, Qt::NoModifier, home->tabBar()->tabRect(1).center());
+        QTest::mouseClick(home->tabBar(), Qt::LeftButton, Qt::NoModifier, home->tabBar()->tabRect(0).center());
         QVERIFY(manager->isVisible());
         QCOMPARE(workspace->width(), terminalWidth);
         QVERIFY(manager->width() > 1000);
@@ -8700,11 +9511,27 @@ private slots:
         auto *newTab = window.findChild<QToolButton *>(QStringLiteral("terminalNewTabButton"));
         auto *sessions = window.findChild<QTabBar *>(QStringLiteral("terminalSessionTabs"));
         QVERIFY(newTab && sessions);
-        newTab->click();
+        window.findChild<QToolButton *>(QStringLiteral("connectionManagerTab"))->click();
         QVERIFY(!filePane->isVisible());
-        QCOMPARE(home->currentIndex(), 1);
+        QCOMPARE(home->currentIndex(), 0);
         QVERIFY(manager->isVisible());
-        home->setCurrentIndex(0);
+        if (!screenshotDir.isEmpty()) {
+            const auto toggleMonitor = [&] {
+#ifdef Q_OS_MACOS
+                if (QApplication::platformName() == QStringLiteral("cocoa"))
+                    return nativeProbeTitlebarClick(&window, QStringLiteral("monitorToggleButton"));
+#endif
+                auto *button = window.findChild<QToolButton *>(QStringLiteral("monitorToggleButton"));
+                if (!button) return false;
+                button->click();
+                return true;
+            };
+            const bool wasHidden = monitor->isHidden();
+            if (wasHidden) QVERIFY(toggleMonitor());
+            QVERIFY(capture(QStringLiteral("with-monitor")));
+            if (wasHidden) QVERIFY(toggleMonitor());
+        }
+        home->setCurrentIndex(2);
         QVERIFY(history->isVisible());
         sessions->tabBarClicked(0);
         QVERIFY(terminal->isVisible());
@@ -8718,7 +9545,7 @@ private slots:
 
         // Repeated navigation must not accumulate splitter-rounding drift.
         for (int index = 0; index < 4; ++index) {
-            newTab->click();
+            window.findChild<QToolButton *>(QStringLiteral("connectionManagerTab"))->click();
             sessions->tabBarClicked(0);
             QTRY_VERIFY(splitRestored());
         }
@@ -8728,7 +9555,7 @@ private slots:
         QVERIFY(fileToggle);
         fileToggle->click();
         QVERIFY(filePane->isHidden());
-        newTab->click();
+        window.findChild<QToolButton *>(QStringLiteral("connectionManagerTab"))->click();
         sessions->tabBarClicked(0);
         QVERIFY(filePane->isHidden());
         fileToggle->click();

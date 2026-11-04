@@ -94,7 +94,7 @@ SoftwareInstallDialog::~SoftwareInstallDialog()
     if(m_request&&m_session&&m_operation!="packages.install")m_session->cancelServerTool(m_request);
 }
 bool SoftwareInstallDialog::connectedToTarget() const {
-    return m_session&&m_session->isConnected()&&m_session->profile().connectionMode==ConnectionMode::Ssh&&belongsToCurrentProfile();
+    return m_session&&m_session->isConnected()&&(m_session->profile().connectionMode==ConnectionMode::Ssh||m_session->profile().connectionMode==ConnectionMode::Local)&&belongsToCurrentProfile();
 }
 bool SoftwareInstallDialog::belongsToCurrentProfile() const {return m_session&&target(m_session)==m_target;}
 void SoftwareInstallDialog::showManager() {

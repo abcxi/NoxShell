@@ -2,6 +2,10 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QComboBox>
+#include <QPainter>
+#include <QResizeEvent>
+#include <QStyledItemDelegate>
 #include <QDropEvent>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -14,6 +18,7 @@
 #include <QSignalBlocker>
 #include <QStyle>
 #include <QTreeWidget>
+#include <QToolButton>
 #include <QTreeWidgetItemIterator>
 #include <QVBoxLayout>
 
@@ -31,12 +36,55 @@ constexpr int kGroupItem = 1;
 constexpr int kServerItem = 2;
 const auto kNoGroupLabel = QStringLiteral("不设置分组");
 
+// Paint only real rows so the unused viewport stays quiet and unstriped.
+class HostRowDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+    {
+        auto styled = option;
+        initStyleOption(&styled, index);
+        const auto kind = index.siblingAtColumn(0).data(kItemKindRole).toInt();
+        const bool selected = styled.state.testFlag(QStyle::State_Selected);
+        const bool dark = styled.palette.color(QPalette::Base).lightness() < 128;
+        if (kind == kGroupItem || index.row() % 2)
+            painter->fillRect(styled.rect, styled.palette.alternateBase());
+        if (selected) {
+            painter->fillRect(styled.rect, QColor(dark ? "#293C53" : "#EAF1FC"));
+            styled.state &= ~(QStyle::State_Selected | QStyle::State_HasFocus);
+            styled.palette.setColor(QPalette::Text,
+                index.column() == 0 ? QColor(dark ? "#8DB8EC" : "#0078D4") : styled.palette.color(QPalette::Text));
+        }
+        QStyledItemDelegate::paint(painter, styled, index);
+        if (selected && index.column() == 0) {
+            painter->fillRect(QRect(option.rect.left(), option.rect.top(), 3, option.rect.height()),
+                QColor(dark ? "#8DB8EC" : "#0078D4"));
+        }
+    }
+};
+
 class HostTreeWidget final : public QTreeWidget {
 public:
     using QTreeWidget::QTreeWidget;
     std::function<void(const QString &, const QString &)> hostDropRequested;
 
 protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QTreeWidget::resizeEvent(event);
+        // Keep useful space for user/authentication/system even on a wide screen.
+        constexpr int minimums[]{160, 170, 68, 92, 68, 90, 80};
+        constexpr int weights[]{28, 27, 8, 12, 7, 9, 9};
+        const int available = std::max(728, viewport()->width());
+        const int extra = available - 728;
+        int used = 0;
+        for (int column = 0; column < 7; ++column) {
+            const int size = column == 6 ? available - used : minimums[column] + extra * weights[column] / 100;
+            setColumnWidth(column, size);
+            used += size;
+        }
+    }
+
     void dropEvent(QDropEvent *event) override
     {
         auto *source = currentItem();
@@ -96,6 +144,18 @@ HostSidebar::HostSidebar(QVector<ServerProfile> servers, QStringList groups, QWi
     m_search->setObjectName(QStringLiteral("hostSearch"));
     m_search->setPlaceholderText(QStringLiteral("搜索名称、IP 或分组"));
     m_search->setClearButtonEnabled(true);
+    m_search->setMaximumWidth(420);
+    m_search->setMinimumWidth(220);
+    m_search->setFixedHeight(34);
+    m_groupFilter = new QComboBox;
+    m_groupFilter->setObjectName(QStringLiteral("hostGroupFilter"));
+    m_groupFilter->setMinimumWidth(132);
+    m_groupFilter->setMaximumWidth(180);
+    m_groupFilter->setFixedHeight(34);
+    m_headerActions = new QWidget(this);
+    m_headerActions->setObjectName(QStringLiteral("hostHeaderActions"));
+    auto *headerLayout = new QHBoxLayout(m_headerActions);
+    headerLayout->setContentsMargins(0, 0, 0, 0);
     auto *addButton = new QPushButton(QStringLiteral("+ 新建连接"));
     addButton->setObjectName(QStringLiteral("hostAddButton"));
     addButton->setToolTip(QStringLiteral("新增远程连接"));
@@ -106,8 +166,11 @@ HostSidebar::HostSidebar(QVector<ServerProfile> servers, QStringList groups, QWi
     m_addSshAction->setObjectName(QStringLiteral("hostAddSshAction"));
     m_addRdpAction->setObjectName(QStringLiteral("hostAddRdpAction"));
     addButton->setMenu(m_addConnectionMenu);
+    addButton->setFixedHeight(34);
+    headerLayout->addWidget(addButton);
     filterRow->addWidget(m_search, 1);
-    filterRow->addWidget(addButton);
+    filterRow->addWidget(m_groupFilter);
+    filterRow->addStretch();
 
     auto *tree = new HostTreeWidget;
     m_list = tree;
@@ -117,11 +180,9 @@ HostSidebar::HostSidebar(QVector<ServerProfile> servers, QStringList groups, QWi
         QStringLiteral("用户"), QStringLiteral("协议"), QStringLiteral("认证方式"), QStringLiteral("系统")});
     m_list->header()->setStretchLastSection(false);
     m_list->header()->setMinimumSectionSize(68);
-    m_list->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_list->header()->setSectionResizeMode(1, QHeaderView::Stretch);
-    for (int column = 2; column < m_list->columnCount(); ++column)
-        m_list->header()->setSectionResizeMode(column, QHeaderView::ResizeToContents);
-    m_list->setAlternatingRowColors(true);
+    m_list->header()->setSectionResizeMode(QHeaderView::Interactive);
+    m_list->setAlternatingRowColors(false);
+    m_list->setItemDelegate(new HostRowDelegate(m_list));
     m_list->setUniformRowHeights(true);
     m_list->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_list->setRootIsDecorated(true);
@@ -172,16 +233,40 @@ HostSidebar::HostSidebar(QVector<ServerProfile> servers, QStringList groups, QWi
     auto *addGroupAction = m_addConnectionMenu->addAction(QStringLiteral("新建分组"));
     addGroupAction->setObjectName(QStringLiteral("hostAddGroupAction"));
     connect(addGroupAction, &QAction::triggered, m_newGroupAction, &QAction::trigger);
-    auto *hint = new QLabel(QStringLiteral("双击连接 · 右键编辑、复制或管理分组"));
+    auto *more = new QToolButton;
+    more->setObjectName(QStringLiteral("hostMoreButton"));
+    more->setText(QStringLiteral("⋯"));
+    more->setToolTip(QStringLiteral("分组操作"));
+    more->setAccessibleName(QStringLiteral("分组操作"));
+    more->setFixedSize(34, 34);
+    more->setPopupMode(QToolButton::InstantPopup);
+    auto *moreMenu = new QMenu(more);
+    moreMenu->addAction(m_newGroupAction);
+    moreMenu->addSeparator();
+    auto *expand = moreMenu->addAction(QStringLiteral("展开全部分组"));
+    auto *collapse = moreMenu->addAction(QStringLiteral("收起全部分组"));
+    connect(expand, &QAction::triggered, m_list, &QTreeWidget::expandAll);
+    connect(collapse, &QAction::triggered, m_list, &QTreeWidget::collapseAll);
+    more->setMenu(moreMenu);
+    filterRow->addWidget(more);
+    auto *hint = new QLabel(QStringLiteral("双击连接 · 右键管理"));
+    m_summary = new QLabel;
+    m_summary->setObjectName(QStringLiteral("hostSummary"));
+    auto *footer = new QHBoxLayout;
+    footer->addWidget(m_summary);
+    footer->addStretch();
+    footer->addWidget(hint);
     hint->setObjectName(QStringLiteral("hostManagementHint"));
+    layout->addWidget(m_headerActions, 0, Qt::AlignRight);
     layout->addLayout(filterRow);
     layout->addWidget(m_list, 1);
-    layout->addWidget(hint);
+    layout->addLayout(footer);
     populate();
 
     connect(m_addSshAction, &QAction::triggered, this, &HostSidebar::addServerRequested);
     connect(m_addRdpAction, &QAction::triggered, this, &HostSidebar::addRdpServerRequested);
     connect(m_search, &QLineEdit::textChanged, this, &HostSidebar::applyFilter);
+    connect(m_groupFilter, &QComboBox::currentIndexChanged, this, [this] { applyFilter(m_search->text()); });
     connect(m_list, &QTreeWidget::currentItemChanged, this,
         [this](QTreeWidgetItem *current, QTreeWidgetItem *) {
             const auto profile = profileForItem(current);
@@ -399,6 +484,18 @@ void HostSidebar::populate()
 {
     const auto selected = profileForItem(m_list->currentItem()).id;
     m_list->clear();
+    const auto selectedGroup = m_groupFilter->currentData().toString();
+    {
+        const QSignalBlocker blocker(m_groupFilter);
+        m_groupFilter->clear();
+        m_groupFilter->addItem(QStringLiteral("全部分组"), QString{});
+        m_groupFilter->addItem(QStringLiteral("未分组"), QStringLiteral("__ungrouped__"));
+        for (const auto &group : std::as_const(m_groups)) m_groupFilter->addItem(group, group);
+        const int index = m_groupFilter->findData(selectedGroup);
+        m_groupFilter->setCurrentIndex(std::max(0, index));
+    }
+    m_summary->setText(QStringLiteral("%1 台服务器 · %2 个分组").arg(m_servers.size()).arg(m_groups.size()));
+    emit serversChanged(m_servers.size());
     if (m_servers.isEmpty() && m_groups.isEmpty()) {
         auto *item = new QTreeWidgetItem(m_list, {QStringLiteral("暂无远程连接 · 点击 + 新建连接或右键新建分组")});
         item->setFlags(Qt::NoItemFlags);
@@ -427,7 +524,7 @@ void HostSidebar::populate()
             item->setText(column, columns.at(column));
             if (column > 0) item->setToolTip(column, columns.at(column));
         }
-        item->setSizeHint(0, QSize(0, 36));
+        item->setSizeHint(0, QSize(0, 38));
     };
 
     // 未设置分组的主机直接平铺；只有真实分组才使用目录节点。
@@ -449,6 +546,7 @@ void HostSidebar::populate()
         auto font = group->font(0);
         font.setBold(true);
         group->setFont(0, font);
+        group->setSizeHint(0, QSize(0, 36));
         for (qsizetype index = 0; index < m_servers.size(); ++index) {
             const auto &server = m_servers.at(index);
             if (server.group.trimmed() != groupName) continue;
@@ -463,6 +561,9 @@ void HostSidebar::populate()
 void HostSidebar::applyFilter(const QString &text)
 {
     const auto filter = text.trimmed();
+    const auto selectedGroup = m_groupFilter->currentData().toString();
+    const bool allGroups = m_groupFilter->currentIndex() == 0;
+    int visible = 0;
     for (int row = 0; row < m_list->topLevelItemCount(); ++row) {
         auto *group = m_list->topLevelItem(row);
         if (group->data(0, kItemKindRole).toInt() == kServerItem) {
@@ -470,10 +571,13 @@ void HostSidebar::applyFilter(const QString &text)
             const bool matches = filter.isEmpty()
                 || profile.name.contains(filter, Qt::CaseInsensitive)
                 || profile.host.contains(filter, Qt::CaseInsensitive);
-            group->setHidden(!matches);
+            const bool groupAllowed = allGroups || m_groupFilter->currentIndex() == 1;
+            group->setHidden(!matches || !groupAllowed);
+            if (matches && groupAllowed) ++visible;
             continue;
         }
         if (group->data(0, kItemKindRole).toInt() != kGroupItem) continue;
+        const bool groupAllowed = allGroups || (m_groupFilter->currentIndex() > 1 && selectedGroup == group->data(0, kGroupNameRole).toString());
         const bool groupMatch = group->data(0, kGroupNameRole).toString()
                                     .contains(filter, Qt::CaseInsensitive);
         bool visibleChild = false;
@@ -483,12 +587,16 @@ void HostSidebar::applyFilter(const QString &text)
             const bool matches = filter.isEmpty() || groupMatch
                 || profile.name.contains(filter, Qt::CaseInsensitive)
                 || profile.host.contains(filter, Qt::CaseInsensitive);
-            item->setHidden(!matches);
+            item->setHidden(!matches || !groupAllowed);
+            if (matches && groupAllowed) ++visible;
             visibleChild |= matches;
         }
-        group->setHidden(!filter.isEmpty() && !groupMatch && !visibleChild);
+        group->setHidden(!groupAllowed || (!filter.isEmpty() && !groupMatch && !visibleChild));
         if (!filter.isEmpty() && (groupMatch || visibleChild)) group->setExpanded(true);
     }
+    m_summary->setText(filter.isEmpty() && allGroups
+        ? QStringLiteral("%1 台服务器 · %2 个分组").arg(m_servers.size()).arg(m_groups.size())
+        : QStringLiteral("显示 %1 / %2 台服务器 · %3 个分组").arg(visible).arg(m_servers.size()).arg(m_groups.size()));
 }
 
 void HostSidebar::rebuildMoveMenu()

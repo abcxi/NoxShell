@@ -196,13 +196,32 @@ QString workspaceStyleSheet(bool dark)
         QWidget#terminalRecentPage { background:@surface@; }
         QLabel#recentLoginTitle, QLabel#recentLoginHint { color:@text@; }
         QLabel#recentLoginEmpty, QLabel#credentialManagerStatus { color:@muted@; }
+        QToolButton#connectionManagerTab {
+            background:transparent; color:@muted@; border:0; border-radius:4px; padding:0;
+        }
+        QToolButton#connectionManagerTab:checked { background:@selection@; color:@accent@; font-weight:600; }
+        QToolButton#connectionManagerTab:hover { background:@canvas@; color:@text@; }
+        QTabBar#terminalSessionTabs[managementActive="true"]::tab:selected {
+            background:transparent; color:@muted@; border-bottom:2px solid transparent;
+        }
+        QLabel#hostSummary { color:@muted@; font-size:12px; }
+        QComboBox#hostGroupFilter {
+            background:@surface@; color:@text@; border:1px solid @line@; border-radius:5px; padding:0 28px 0 10px;
+        }
+        QComboBox#hostGroupFilter::down-arrow { image:url(:/assets/chevron-down.svg); width:12px; height:12px; }
+        QToolButton#hostMoreButton {
+            background:@surface@; color:@muted@; border:1px solid @line@; border-radius:5px; font-size:20px;
+        }
+        QToolButton#hostMoreButton:hover { background:@canvas@; color:@text@; }
+        QToolButton#hostMoreButton::menu-indicator, QToolButton#terminalNewTabButton::menu-indicator { image:none; }
+        QComboBox#hostGroupFilter:hover { border-color:@focusLine@; }
         QTabWidget#connectionHomeTabs::pane { background:@surface@; border:0; }
         QTabBar#connectionHomeTabBar { background:@surface@; }
         QTabBar#connectionHomeTabBar::tab { color:@muted@; background:transparent; }
-        QTabBar#connectionHomeTabBar::tab:selected { color:@text@; background:transparent; border-bottom-color:@accent@; }
+        QTabBar#connectionHomeTabBar::tab:selected { color:@accent@; background:transparent; border-bottom-color:@accent@; }
         QTabWidget#connectionHomeTabs QTreeWidget#hostList, QTreeWidget#recentLoginList,
         QTreeWidget#savedCredentialList {
-            background:@surface@; color:@text@; alternate-background-color:@canvas@; border:1px solid @line@;
+            background:@surface@; color:@text@; alternate-background-color:@canvas@; border:1px solid @line@; border-radius:6px;
         }
         QTabWidget#connectionHomeTabs QTreeWidget::item { border:0; }
         QTabWidget#connectionHomeTabs QTreeWidget::item:selected,
@@ -219,7 +238,8 @@ QString workspaceStyleSheet(bool dark)
         }
         QTabWidget#connectionHomeTabs QLineEdit#hostSearch:focus { border-color:@focusLine@; }
         QTabWidget#connectionHomeTabs QPushButton#hostAddButton {
-            background:@accent@; color:white; border:1px solid @accent@;
+            border-radius:6px;
+            background:@accent@; color:@primaryText@; border:1px solid @accent@;
         }
         QTabWidget#connectionHomeTabs QPushButton#hostAddButton:hover { background:@focusLine@; }
         QTabBar#connectionHomeTabBar::tab:hover { background:@canvas@; color:@text@; }
@@ -231,6 +251,7 @@ QString workspaceStyleSheet(bool dark)
     const auto c = workspaceColors(dark);
     const QMap<QString, QColor> tokens{{"background",c.background},{"canvas",c.canvas},{"surface",c.surface},
         {"raised",c.raised},{"line",c.line},{"focusLine",c.focusLine},{"text",c.text},{"muted",c.muted},
+        {"primaryText",QColor(dark ? "#14171C" : "#FFFFFF")},
         {"selection",QColor(dark ? "#293C53" : "#EAF1FC")},{"accent",QColor(dark ? "#8BB8EE" : "#3978C8")},
         {"scrollThumb",QColor(dark ? "#4B535F" : "#C8CDD5")}};
     for (auto it=tokens.cbegin();it!=tokens.cend();++it) style.replace("@"+it.key()+"@",it.value().name());
@@ -748,12 +769,13 @@ QString applicationStyleSheet(bool dark)
         QScrollBar::handle:vertical { background: #C6D0DB; min-height: 28px; border-radius: 5px; margin: 2px; }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         QWidget#remoteFileEditor { background:#F3F6FA; }
-        QToolButton#fileWorkspaceExpandButton, QToolButton#fileWorkspaceCloseButton {
+        QToolButton#fileWorkspaceExpandButton, QToolButton#fileWorkspaceCloseButton, QToolButton#remoteFileEditorExpandButton {
             color:#536D88; background:transparent; border:1px solid transparent; border-radius:4px;
             font-size:17px; padding:0;
         }
         QToolButton#fileWorkspaceExpandButton:hover, QToolButton#fileWorkspaceExpandButton:checked,
-        QToolButton#fileWorkspaceCloseButton:hover { color:#2469BA; background:#E8F3FF; border-color:#C4DBF8; }
+        QToolButton#fileWorkspaceCloseButton:hover, QToolButton#remoteFileEditorExpandButton:hover,
+        QToolButton#remoteFileEditorExpandButton:checked { color:#2469BA; background:#E8F3FF; border-color:#C4DBF8; }
         QSplitter#paneEditorSplitter::handle { background:#D8E2ED; }
         QSplitter#paneEditorSplitter::handle:hover { background:#8BBDF4; }
         QPlainTextEdit#remoteFileEditorText {
@@ -982,9 +1004,10 @@ QString applicationStyleSheet(bool dark)
         }
         QFrame#remoteFileFindPanel QToolButton:checked { color:#70B7FF; background:#173D5D; border-color:#3F83B8; }
         QWidget#remoteFileEditor { background:#141D28; }
-        QToolButton#fileWorkspaceExpandButton, QToolButton#fileWorkspaceCloseButton { color:#A8BCD1; }
+        QToolButton#fileWorkspaceExpandButton, QToolButton#fileWorkspaceCloseButton, QToolButton#remoteFileEditorExpandButton { color:#A8BCD1; }
         QToolButton#fileWorkspaceExpandButton:hover, QToolButton#fileWorkspaceExpandButton:checked,
-        QToolButton#fileWorkspaceCloseButton:hover { color:#DFECFF; background:#263F5E; border-color:#3B5A7C; }
+        QToolButton#fileWorkspaceCloseButton:hover, QToolButton#remoteFileEditorExpandButton:hover,
+        QToolButton#remoteFileEditorExpandButton:checked { color:#DFECFF; background:#263F5E; border-color:#3B5A7C; }
         QSplitter#paneEditorSplitter::handle { background:#303D4A; }
         QSplitter#paneEditorSplitter::handle:hover { background:#3F83B8; }
         QPlainTextEdit#remoteFileEditorText { color:#D5DFED; background:#18222F; border:0; selection-background-color:#304F76; selection-color:#F0F6FF; }

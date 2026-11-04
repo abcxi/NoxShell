@@ -11,6 +11,8 @@ class QMenu;
 class QTreeWidget;
 class QTreeWidgetItem;
 class QAction;
+class QComboBox;
+class QLabel;
 
 namespace noxshell::ui {
 
@@ -21,6 +23,7 @@ public:
     explicit HostSidebar(QVector<ServerProfile> servers = {}, QStringList groups = {}, QWidget *parent = nullptr);
 
     [[nodiscard]] QVector<ServerProfile> servers() const { return m_servers; }
+    QWidget *headerActions() const { return m_headerActions; }
     void selectFirstServer();
     bool selectServerById(const QString &serverId);
     void addServer(const ServerProfile &profile);
@@ -34,6 +37,7 @@ public:
     bool moveServerToGroup(const QString &serverId, const QString &group);
 
 signals:
+    void serversChanged(int count);
     void serverSelected(const ServerProfile &profile);
     void serverConnectRequested(const ServerProfile &profile);
     void serverEditRequested(const ServerProfile &profile);
@@ -58,6 +62,9 @@ private:
     void rebuildMoveMenu();
 
     QLineEdit *m_search{};
+    QComboBox *m_groupFilter{};
+    QLabel *m_summary{};
+    QWidget *m_headerActions{};
     QTreeWidget *m_list{};
     QMenu *m_contextMenu{};
     QMenu *m_moveMenu{};

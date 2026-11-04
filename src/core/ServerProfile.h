@@ -16,6 +16,7 @@ enum class ConnectionMode {
     Demo,
     Ssh,
     Rdp,
+    Local,
 };
 
 enum class AuthenticationMethod {
@@ -44,6 +45,9 @@ struct ServerProfile {
     // Transient connection options, never written to the server database.
     QNetworkProxy transportProxy{QNetworkProxy::NoProxy};
     QString remoteShell;
+    // Local transport options, never persisted as remote credentials.
+    QString localDirectory;
+    QStringList localShellArguments;
 };
 
 inline QString stateText(ServerState state)

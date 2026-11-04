@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -16,6 +17,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -52,7 +55,12 @@ func main() {
 	metricsMode := flag.String("metrics-mode", "off", "off, normal, or oversized (synthetic data, never execute commands)")
 	sizeMode := flag.String("directory-size-mode", "off", "off, normal, error, oversized, or mixed (synthetic data only)")
 	channelDelay := flag.Int("extra-channel-delay-ms", 0, "delay additional channel opens")
+	sftpRoot := flag.String("sftp-root", "", "optional absolute temporary directory for real local OpenSSH SFTP tests")
+	sftpDenyMetadata := flag.Bool("sftp-deny-metadata", false, "deny fsetstat for fail-closed metadata tests")
 	flag.Parse()
+	if *sftpRoot != "" && !filepath.IsAbs(*sftpRoot) {
+		panic("sftp-root must be absolute")
+	}
 	expectedPassword := syntheticPassword
 	if *passwordCase == "unicode" {
 		expectedPassword = syntheticUnicodePassword
@@ -167,7 +175,7 @@ func main() {
 		go func() {
 			defer channel.Close()
 			inputDone := make(chan struct{})
-			if *shellMode != "no-read" {
+			if *shellMode != "no-read" && *sftpRoot == "" {
 				go func() {
 					defer close(inputDone)
 					var target io.Writer = io.Discard
@@ -179,9 +187,37 @@ func main() {
 			}
 			for request := range channelRequests {
 				supported := request.Type == "pty-req" || request.Type == "shell" || request.Type == "window-change" ||
+					(request.Type == "subsystem" && *sftpRoot != "") ||
 					(request.Type == "exec" && (*metricsMode != "off" || *sizeMode != "off"))
 				if request.WantReply {
 					_ = request.Reply(supported, nil)
+				}
+				if request.Type == "subsystem" && *sftpRoot != "" {
+					var payload struct{ Name string }
+					if ssh.Unmarshal(request.Payload, &payload) != nil || payload.Name != "sftp" {
+						return
+					}
+					serverPath := ""
+					for _, candidate := range []string{"/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/lib/ssh/sftp-server"} {
+						if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+							serverPath = candidate
+							break
+						}
+					}
+					if serverPath == "" {
+						return
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					args := []string{"-d", *sftpRoot, "-u", "077"}
+					if *sftpDenyMetadata {
+						args = append(args, "-P", "fsetstat")
+					}
+					cmd := exec.CommandContext(ctx, serverPath, args...)
+					cmd.Stdin, cmd.Stdout, cmd.Stderr = channel, channel, io.Discard
+					cmd.WaitDelay = time.Second
+					_ = cmd.Run()
+					return
 				}
 				if request.Type == "exec" && *sizeMode != "off" {
 					var payload struct{ Command string }
@@ -250,6 +286,9 @@ func main() {
 					return
 				}
 				if request.Type == "shell" {
+					if *sftpRoot != "" {
+						go func() { defer close(inputDone); _, _ = io.Copy(io.Discard, channel) }()
+					}
 					report("shell_opened", nil)
 					_, _ = channel.Write([]byte("fixture-user@localtest:~$ "))
 					switch *shellMode {

@@ -8,6 +8,8 @@
 #include "AppTheme.h"
 
 #include <QDir>
+#include <QDirIterator>
+#include <QElapsedTimer>
 #include <QCheckBox>
 #include <QCursor>
 #include <QDragEnterEvent>
@@ -26,10 +28,12 @@
 #include <QMimeData>
 #include <QProcess>
 #include <QProgressBar>
+#include <QProgressDialog>
 #include <QResizeEvent>
 #include <QPainter>
 #include <QMouseEvent>
 #include <QStandardPaths>
+#include <QStorageInfo>
 #include <QSplitter>
 #include <QShortcut>
 #include <QStackedLayout>
@@ -568,7 +572,15 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
     });
     connect(m_session, &SshSession::fileOperationProgress, this,
         [this](RemoteFileOperation operation, const QString &path, quint64 completed, quint64 total) {
-            Q_UNUSED(operation);
+            if (operation == RemoteFileOperation::Remove) {
+                if (m_removalDialog) {
+                    m_removalDialog->setRange(0, int(total));
+                    m_removalDialog->setValue(int(completed));
+                    m_removalDialog->setLabelText(total ? QStringLiteral("正在删除 %1\n已删除 %2 / %3 项").arg(path).arg(completed).arg(total)
+                                                       : QStringLiteral("正在扫描 %1\n扫描通过后开始删除；可随时取消").arg(path));
+                }
+                return;
+            }
             const int percent = total > 0 ? qRound(completed * 100.0 / total) : 0;
             m_statusLabel->setText(total > 0
                     ? QStringLiteral("  传输中 %1%  ·  %2").arg(percent).arg(QFileInfo(path).fileName())
@@ -576,7 +588,14 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
         });
     connect(m_session, &SshSession::fileOperationFinished, this,
         [this](RemoteFileOperation operation, const QString &path) {
-            if (operation == RemoteFileOperation::Remove && !m_removeQueue.isEmpty()) {
+            if (operation == RemoteFileOperation::MakeDirectory && m_uploadPhase == 2
+                && path == m_uploadDirectory.second) {
+                m_uploadPhase = 3;
+                m_uploadCheckPath = path;
+                m_session->listDirectory(path);
+                return;
+            }
+            if (operation == RemoteFileOperation::Remove && !m_removeQueue.isEmpty() && path == m_removeQueue.first().first) {
                 m_removeQueue.removeFirst();
                 ++m_removeSucceeded;
                 QTimer::singleShot(0, this, &FilePanel::startNextRemoval);
@@ -598,7 +617,12 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
         });
     connect(m_session, &SshSession::fileOperationFailed, this,
         [this](RemoteFileOperation operation, const QString &path, const QString &message) {
-            if (operation == RemoteFileOperation::Remove && !m_removeQueue.isEmpty()) {
+            if (operation == RemoteFileOperation::MakeDirectory && m_uploadPhase == 2
+                && path == m_uploadDirectory.second) {
+                stopDirectoryUpload(QStringLiteral("文件夹上传准备失败：") + message);
+                return;
+            }
+            if (operation == RemoteFileOperation::Remove && !m_removeQueue.isEmpty() && path == m_removeQueue.first().first) {
                 m_removeFailures.append(QStringLiteral("%1：%2").arg(QFileInfo(path).fileName(), message));
                 m_removeQueue.removeFirst();
                 QTimer::singleShot(0, this, &FilePanel::startNextRemoval);
@@ -632,7 +656,11 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
             updateActionState();
         });
     connect(m_session, &SshSession::connectionChanged, this, [this](bool connected, const QString &message) {
-        if (!connected) {cancelSizeCalculations();m_pendingUploads.clear();}
+        if (!connected) {
+            cancelSizeCalculations();m_pendingUploads.clear();stopDirectoryUpload();
+            if (m_removalDialog) {m_session->cancelRemoval(); m_removalDialog->deleteLater(); m_removalDialog = nullptr;}
+            m_removeQueue.clear(); m_mutationInFlight = false;
+        }
         m_connected = connected;
         m_directoryTree->setEnabled(connected);
         updateActionState();
@@ -653,6 +681,7 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
 
 FilePanel::~FilePanel()
 {
+    if (m_removalDialog && m_session) m_session->cancelRemoval();
     if (m_sizeRequest && m_session) m_session->cancelDirectorySize();
 }
 
@@ -678,6 +707,9 @@ void FilePanel::resizeEvent(QResizeEvent *event)
 
 void FilePanel::setServer(const ServerProfile &profile)
 {
+    if (m_removalDialog) {m_session->cancelRemoval(); m_removalDialog->deleteLater(); m_removalDialog = nullptr;}
+    stopDirectoryUpload();
+    m_pendingUploads.clear();
     cancelSizeCalculations();
     finishInlineRename(false);
     m_profile = profile;
@@ -703,7 +735,7 @@ void FilePanel::setServer(const ServerProfile &profile)
     m_directoryTree->setEnabled(false);
     m_pathEdit->setPath(m_currentPath);
     m_backButton->setEnabled(false);
-    m_statusLabel->setText(QStringLiteral("  等待 %1 的 SFTP 会话").arg(profile.name));
+    m_statusLabel->setText(QStringLiteral("  等待 %1 的文件会话").arg(profile.name));
     updateActionState();
     if (m_session->isConnected() && m_session->profile().id == profile.id) openInitialDirectory();
 }
@@ -761,8 +793,8 @@ void FilePanel::openInitialDirectory()
     }
     m_tree->clear();
     m_tree->setEnabled(false);
-    m_statusLabel->setText(QStringLiteral("  正在定位远端主目录…"));
-    showFileLoading(QStringLiteral("正在定位远端主目录…"));
+    m_statusLabel->setText(QStringLiteral("  正在定位主目录…"));
+    showFileLoading(QStringLiteral("正在定位主目录…"));
     m_session->requestHomeDirectory();
 }
 
@@ -793,6 +825,7 @@ void FilePanel::navigateTo(const QString &path, bool addToHistory)
 
 void FilePanel::showEntries(const QString &path, const RemoteFileEntries &entries)
 {
+    handleUploadDirectory(path, entries);
     if(m_pendingUploads.contains(path))uploadCheckedFiles(m_pendingUploads.take(path),path,entries);
     if (auto *directoryNode = m_pendingDirectoryNodes.take(path)) {
         populateDirectoryNode(directoryNode, entries);
@@ -804,19 +837,24 @@ void FilePanel::showEntries(const QString &path, const RemoteFileEntries &entrie
     m_tree->setEnabled(true);
     for (const auto &entry : entries) {
         const auto size = entry.directory ? QStringLiteral("—") : formatSize(entry.size);
-        const auto type = entry.directory ? QStringLiteral("文件夹") : entry.symbolicLink ? QStringLiteral("符号链接") : QStringLiteral("文件");
+        const auto kind = entry.permissions & 0170000U;
+        const bool executable = !entry.directory && !entry.symbolicLink && (kind == 0 || kind == 0100000U)
+            && ((entry.permissions & 0111U) || (m_profile.os == QStringLiteral("windows")
+                && QStringList{"exe", "com", "bat", "cmd", "ps1"}.contains(QFileInfo(entry.name).suffix().toLower())));
+        const auto type = entry.directory ? QStringLiteral("文件夹") : entry.symbolicLink ? QStringLiteral("符号链接")
+            : executable ? QStringLiteral("可执行文件") : QStringLiteral("文件");
         const auto modified = entry.modifiedAt.isValid() ? entry.modifiedAt.toString(QStringLiteral("yyyy/MM/dd HH:mm")) : QStringLiteral("—");
         auto *item = new FileListItem(m_tree,
             {entry.name, size, type, modified, permissionText(entry.permissions), ownerGroupText(entry)});
-        item->setIcon(0, style()->standardIcon(entry.directory ? QStyle::SP_DirIcon
-                                                               : entry.symbolicLink ? QStyle::SP_FileLinkIcon : QStyle::SP_FileIcon));
+        item->setIcon(0, executable ? QIcon(QStringLiteral(":/assets/executable-file.svg"))
+            : style()->standardIcon(entry.directory ? QStyle::SP_DirIcon : entry.symbolicLink ? QStyle::SP_FileLinkIcon : QStyle::SP_FileIcon));
         item->setData(0, kPathRole, entry.path);
         item->setData(0, kDirectoryRole, entry.directory);
         item->setData(0, kPermissionsRole, entry.permissions);
         item->setData(0, kSymbolicLinkRole, entry.symbolicLink);
         item->setData(0, kSizeRole, QVariant::fromValue(entry.size));
         item->setData(0, kSizeKnownRole, !entry.directory);
-        item->setToolTip(0, entry.path);
+        item->setToolTip(0, executable ? entry.path + QStringLiteral("\n可执行文件（具有执行权限）。双击不会执行；文本脚本仍可编辑，二进制文件会拒绝文本编辑。") : entry.path);
         item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
         if (entry.directory) updateSizeCell(item);
     }
@@ -919,6 +957,8 @@ void FilePanel::startNextDirectorySize()
 
 void FilePanel::showError(const QString &path, const QString &message)
 {
+    if ((m_uploadPhase == 1 || m_uploadPhase == 3) && path == m_uploadCheckPath)
+        stopDirectoryUpload(QStringLiteral("文件夹上传准备失败：") + message);
     if(m_pendingUploads.remove(path))m_statusLabel->setText(QStringLiteral("上传已取消：无法检查目标目录 · ")+message);
     if (auto *directoryNode = m_pendingDirectoryNodes.take(path)) {
         qDeleteAll(directoryNode->takeChildren());
@@ -936,7 +976,7 @@ void FilePanel::showError(const QString &path, const QString &message)
     auto *item = new QTreeWidgetItem(m_tree, {QStringLiteral("无法读取目录"), QStringLiteral("—"), QStringLiteral("—"),
         QStringLiteral("—"), QStringLiteral("—"), QStringLiteral("—")});
     item->setForeground(0, QColor(QStringLiteral("#D54941")));
-    m_statusLabel->setText(QStringLiteral("  SFTP 错误 · %1").arg(message));
+    m_statusLabel->setText(QStringLiteral("  文件访问错误 · %1").arg(message));
     updateActionState();
 }
 
@@ -958,9 +998,13 @@ void FilePanel::initializeDirectoryTree()
     m_pendingDirectoryNodes.clear();
     m_directoryTree->clear();
     m_directoryTree->setEnabled(m_connected);
-    auto *root = new QTreeWidgetItem(m_directoryTree, {QStringLiteral("/")});
+    QString rootPath = QStringLiteral("/");
+#ifdef Q_OS_WIN
+    if (m_profile.connectionMode == ConnectionMode::Local) rootPath = QStorageInfo(m_homePath).rootPath();
+#endif
+    auto *root = new QTreeWidgetItem(m_directoryTree, {rootPath});
     root->setIcon(0, style()->standardIcon(QStyle::SP_DriveHDIcon));
-    root->setData(0, kPathRole, QStringLiteral("/"));
+    root->setData(0, kPathRole, rootPath);
     root->setData(0, kDirectoryRole, true);
     root->setData(0, kDirectoryLoadedRole, false);
     auto *placeholder = new QTreeWidgetItem(root, {QStringLiteral("加载中…")});
@@ -1011,20 +1055,23 @@ void FilePanel::revealDirectoryPath(const QString &path)
     m_directoryTargetPath = normalized;
     auto *current = m_directoryTree->topLevelItem(0);
     current->setExpanded(true);
-    if (normalized == QStringLiteral("/")) {
+    const auto rootPath = current->data(0, kPathRole).toString();
+    if (normalized == QDir::cleanPath(rootPath)) {
         m_directoryTree->setCurrentItem(current);
         m_directoryTree->scrollToItem(current);
         return;
     }
 
-    const auto components = normalized.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    QString assembled;
+    const auto relative = normalized.mid(rootPath.size());
+    const auto components = relative.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    QString assembled = rootPath;
     for (qsizetype index = 0; index < components.size(); ++index) {
         if (!current->data(0, kDirectoryLoadedRole).toBool()) {
             requestDirectoryNode(current);
             return;
         }
-        assembled += QLatin1Char('/') + components.at(index);
+        if (!assembled.endsWith(QLatin1Char('/'))) assembled += QLatin1Char('/');
+        assembled += components.at(index);
         QTreeWidgetItem *next = nullptr;
         for (int childIndex = 0; childIndex < current->childCount(); ++childIndex) {
             auto *child = current->child(childIndex);
@@ -1091,20 +1138,156 @@ void FilePanel::uploadFile()
 void FilePanel::uploadLocalFiles(const QStringList &localPaths, const QString &remoteDirectory)
 {
     if (!m_connected || localPaths.isEmpty()) return;
+    if (m_uploadPreparation) {
+        m_statusLabel->setText(QStringLiteral("正在准备文件夹上传，请等待完成或取消后再拖入"));
+        return;
+    }
     const auto destination=normalizePath(remoteDirectory);
-    m_pendingUploads[destination].append(localPaths);
+    QStringList files;
+    for (const auto &path : localPaths) {
+        const QFileInfo source(QDir::cleanPath(path));
+        if (source.isSymLink() || (!source.isFile() && !source.isDir())) continue;
+        if (source.isDir()) {
+            if (source.fileName().isEmpty() || source.isRoot() || m_uploadDirectories.size() >= 5000) {
+                stopDirectoryUpload(QStringLiteral("无法上传根目录或超过 5000 项的拖拽批次"));
+                return;
+            }
+            m_uploadDirectories.append({source.canonicalFilePath(), QDir(destination).filePath(source.fileName())});
+        } else files.append(source.absoluteFilePath());
+    }
+    if (!m_uploadDirectories.isEmpty()) {
+        m_uploadVisited = m_uploadDirectories.size();
+        m_uploadOverwritePolicy = AppSettings::value("files/overwrite").toString();
+        m_uploadPreparation = new QProgressDialog(QStringLiteral("正在准备文件夹上传，保留目录结构；跳过符号链接。取消仅停止后续入队，已入队任务请在传输列表取消。"),
+            QStringLiteral("停止后续入队"), 0, 0, this);
+        m_uploadPreparation->setObjectName(QStringLiteral("directoryUploadPreparation"));
+        m_uploadPreparation->setWindowTitle(QStringLiteral("文件夹上传"));
+        m_uploadPreparation->setWindowModality(Qt::NonModal);
+        m_uploadPreparation->setMinimumDuration(500);
+        connect(m_uploadPreparation, &QProgressDialog::canceled, this, [this] {
+            stopDirectoryUpload(QStringLiteral("已停止后续上传入队；已入队任务可在传输列表取消"));
+        });
+        nextUploadDirectory();
+    }
+    if (files.isEmpty()) return;
+    m_pendingUploads[destination].append(files);
     m_statusLabel->setText(QStringLiteral("正在检查上传目标目录…"));
     m_session->listDirectory(destination);
 }
 
+void FilePanel::stopDirectoryUpload(const QString &message)
+{
+    ++m_uploadGeneration;
+    m_uploadPhase = 0;
+    m_uploadDirectories.clear();
+    m_uploadIterator.reset();
+    m_uploadEntries.clear();
+    m_uploadCheckPath.clear();
+    if (m_uploadPreparation) {
+        m_uploadPreparation->hide();
+        m_uploadPreparation->deleteLater();
+        m_uploadPreparation = nullptr;
+    }
+    if (!message.isEmpty()) m_statusLabel->setText(message);
+}
+
+void FilePanel::nextUploadDirectory()
+{
+    if (!m_connected || !m_uploadPreparation) return;
+    m_uploadIterator.reset();
+    if (m_uploadDirectories.isEmpty()) {
+        stopDirectoryUpload(QStringLiteral("文件夹准备完成，文件已加入传输队列"));
+        navigateTo(m_currentPath, false);
+        return;
+    }
+    m_uploadDirectory = m_uploadDirectories.takeFirst();
+    const QFileInfo source(m_uploadDirectory.first);
+    if (!source.isDir() || source.isSymLink() || !source.isReadable()
+        || source.canonicalFilePath() != source.absoluteFilePath()) {
+        stopDirectoryUpload(QStringLiteral("文件夹已移动、不可读或变为符号链接，停止后续入队"));
+        return;
+    }
+    m_uploadPhase = 1;
+    m_uploadCheckPath = QFileInfo(m_uploadDirectory.second).path();
+    m_session->listDirectory(m_uploadCheckPath);
+}
+
+bool FilePanel::handleUploadDirectory(const QString &path, const RemoteFileEntries &entries)
+{
+    if (!m_uploadPreparation || path != m_uploadCheckPath) return false;
+    if (m_uploadPhase == 1) {
+        const auto found = std::find_if(entries.cbegin(), entries.cend(), [this](const auto &entry) {
+            return entry.path == m_uploadDirectory.second;
+        });
+        if (found == entries.cend()) {
+            m_uploadPhase = 2;
+            m_session->createDirectory(m_uploadDirectory.second);
+        } else if (!found->directory || found->symbolicLink) {
+            stopDirectoryUpload(QStringLiteral("目标同名项不是普通目录，停止上传：") + m_uploadDirectory.second);
+        } else {
+            m_uploadPhase = 3;
+            m_uploadCheckPath = m_uploadDirectory.second;
+            m_session->listDirectory(m_uploadCheckPath);
+        }
+    } else if (m_uploadPhase == 3) {
+        m_uploadEntries = entries;
+        m_uploadIterator = std::make_unique<QDirIterator>(m_uploadDirectory.first,
+            QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::NoIteratorFlags);
+        m_uploadPhase = 4;
+        scanUploadDirectory();
+    }
+    return true;
+}
+
+void FilePanel::scanUploadDirectory()
+{
+    if (m_uploadPhase != 4 || !m_uploadIterator || !m_connected) return;
+    if (QFileInfo(m_uploadDirectory.first).canonicalFilePath() != m_uploadDirectory.first) {
+        stopDirectoryUpload(QStringLiteral("本地目录发生变化，停止后续入队"));
+        return;
+    }
+    const auto generation = m_uploadGeneration;
+    QStringList files;
+    QElapsedTimer slice;
+    slice.start();
+    for (int batch = 0; batch < 64 && slice.elapsed() < 8 && m_uploadIterator->hasNext(); ++batch) {
+        m_uploadIterator->next();
+        const auto info = m_uploadIterator->fileInfo();
+        if (++m_uploadVisited > 5000 || m_uploadDirectory.second.size() > 4096) {
+            stopDirectoryUpload(QStringLiteral("文件夹超过 5000 项或路径过长，停止后续入队；可分批上传"));
+            return;
+        }
+        if (info.isSymLink()) continue; // Never follow links (including directory cycles).
+        if (info.isDir()) {
+            if (info.absoluteFilePath().count(QLatin1Char('/')) > 64) {
+                stopDirectoryUpload(QStringLiteral("目录层级超过安全上限，停止后续入队"));
+                return;
+            }
+            m_uploadDirectories.append({info.absoluteFilePath(), QDir(m_uploadDirectory.second).filePath(info.fileName())});
+        } else if (info.isFile()) files.append(info.absoluteFilePath());
+    }
+    if (!files.isEmpty()) uploadCheckedFiles(files, m_uploadDirectory.second, m_uploadEntries);
+    // An overwrite dialog can disconnect, cancel or switch the session while nested.
+    if (generation != m_uploadGeneration || !m_uploadPreparation) return;
+    m_uploadPreparation->setLabelText(QStringLiteral("已检查 %1 项，待处理目录 %2 个。取消仅停止后续入队。")
+        .arg(m_uploadVisited).arg(m_uploadDirectories.size()));
+    const bool more = m_uploadIterator->hasNext();
+    QTimer::singleShot(0, this, [this, generation, more] {
+        if (generation != m_uploadGeneration) return;
+        if (more) scanUploadDirectory();
+        else nextUploadDirectory();
+    });
+}
+
 void FilePanel::uploadCheckedFiles(const QStringList &localPaths,const QString &destination,const RemoteFileEntries &entries)
 {
+    const auto generation = m_uploadGeneration;
     int queued=0,skipped=0;
-    auto policy=AppSettings::value("files/overwrite").toString();
+    auto policy = m_uploadPhase == 4 ? m_uploadOverwritePolicy : AppSettings::value("files/overwrite").toString();
     const auto endpoint=m_session->profile();
     for (const auto &localPath : localPaths) {
         const QFileInfo source(localPath);
-        if (!source.isFile()) {
+        if (!source.isFile() || source.isSymLink()) {
             ++skipped;
             continue;
         }
@@ -1113,14 +1296,16 @@ void FilePanel::uploadCheckedFiles(const QStringList &localPaths,const QString &
             : destination + QLatin1Char('/') + source.fileName();
         const auto existing=std::find_if(entries.cbegin(),entries.cend(),[&remotePath](const auto &e){return e.path==remotePath;});
         if(existing!=entries.cend()) {
-            if(existing->directory || policy=="skip"){++skipped;continue;}
+            if(existing->directory || existing->symbolicLink || policy=="skip"){++skipped;continue;}
             if(policy!="overwrite") {
                 const auto answer=QMessageBox::question(this,QStringLiteral("上传同名文件"),
-                    QStringLiteral("远端已存在 %1，是否覆盖？").arg(remotePath),
+                    QStringLiteral("目标已存在 %1，是否覆盖？").arg(remotePath),
                     QMessageBox::Yes|QMessageBox::YesToAll|QMessageBox::No|QMessageBox::NoToAll|QMessageBox::Cancel,QMessageBox::No);
-                if(answer==QMessageBox::Cancel)break;
+                if (generation != m_uploadGeneration) break;
+                if(answer==QMessageBox::Cancel){stopDirectoryUpload(QStringLiteral("已取消后续上传入队"));break;}
                 if(answer==QMessageBox::NoToAll)policy="skip";
                 if(answer==QMessageBox::YesToAll)policy="overwrite";
+                if (m_uploadPhase == 4) m_uploadOverwritePolicy = policy;
                 if(answer==QMessageBox::No || answer==QMessageBox::NoToAll){++skipped;continue;}
             }
         }
@@ -1134,7 +1319,7 @@ void FilePanel::uploadCheckedFiles(const QStringList &localPaths,const QString &
                 .arg(queued)
                 .arg(skipped > 0 ? QStringLiteral("，已跳过 %1 个同名文件、目录或无效项").arg(skipped) : QString{}));
     } else if (skipped > 0) {
-        m_statusLabel->setText(QStringLiteral("  拖拽上传暂不支持本地目录，请选择文件。"));
+        m_statusLabel->setText(QStringLiteral("  已跳过同名、无效或符号链接项目。"));
     }
 }
 
@@ -1354,27 +1539,33 @@ void FilePanel::removeSelected()
     if (m_mutationInFlight || m_inlineRenameActive) return;
     const auto items = selectedEntries();
     if (items.isEmpty()) return;
-    const auto answer = QMessageBox::warning(this, QStringLiteral("删除远端项目"),
-        items.size() == 1
-            ? (items.first()->data(0, kDirectoryRole).toBool()
-                    ? QStringLiteral("确定删除空目录“%1”吗？非空目录会被服务器拒绝。此操作不可撤销。")
-                          .arg(QFileInfo(items.first()->data(0, kPathRole).toString()).fileName())
-                    : QStringLiteral("确定删除文件“%1”吗？此操作不可撤销。")
-                          .arg(QFileInfo(items.first()->data(0, kPathRole).toString()).fileName()))
-            : QStringLiteral("确定删除选中的 %1 个项目吗？非空目录会被服务器拒绝，其他项目仍会继续删除。此操作不可撤销。")
-                  .arg(items.size()),
+    QStringList paths;
+    QList<QPair<QString, bool>> targets;
+    const auto serverId = m_profile.id;
+    for (auto *item : items) targets.append({item->data(0, kPathRole).toString(), item->data(0, kDirectoryRole).toBool()});
+    for (auto *item : items) if (paths.size() < 10) paths.append(item->data(0, kPathRole).toString());
+    const auto answer = QMessageBox::warning(this, m_profile.connectionMode == ConnectionMode::Local ? QStringLiteral("删除本机项目") : QStringLiteral("删除远端项目"),
+        QStringLiteral("确定永久删除选中的 %1 个项目及文件夹内全部内容吗？\n\n%2%3\n\n不跟随符号链接。最多扫描 10000 项、64 层，限时 60 秒。\n可以取消后续删除；已删除内容无法恢复。失败后其他选中项仍会继续删除。")
+            .arg(items.size()).arg(paths.join('\n')).arg(items.size() > 10 ? QStringLiteral("\n……") : QString{}),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer != QMessageBox::Yes) return;
+    if (answer != QMessageBox::Yes || !m_connected || m_profile.id != serverId) return;
 
-    m_removeQueue.clear();
-    for (auto *item : items) {
-        const auto path = item->data(0, kPathRole).toString();
-        if (!path.isEmpty()) m_removeQueue.append({path, item->data(0, kDirectoryRole).toBool()});
-    }
+    m_removeQueue = targets;
     if (m_removeQueue.isEmpty()) return;
     m_removeTotal = m_removeQueue.size();
     m_removeSucceeded = 0;
     m_removeFailures.clear();
+    m_removeCanceled = false;
+    m_removalDialog = new QProgressDialog(QStringLiteral("准备删除"), QStringLiteral("取消后续删除"), 0, 0, this);
+    m_removalDialog->setObjectName(QStringLiteral("fileRemovalProgress"));
+    m_removalDialog->setWindowTitle(QStringLiteral("删除文件／文件夹"));
+    m_removalDialog->setAutoClose(false); m_removalDialog->setAutoReset(false);
+    m_removalDialog->setMinimumDuration(0);
+    connect(m_removalDialog, &QProgressDialog::canceled, this, [this] {
+        m_removeCanceled = true;
+        m_session->cancelRemoval();
+    });
+    m_removalDialog->show();
     m_statusLabel->setToolTip({});
     m_mutationInFlight = true;
     m_tree->clearSelection();
@@ -1384,6 +1575,7 @@ void FilePanel::removeSelected()
 
 void FilePanel::startNextRemoval()
 {
+    if (m_removeCanceled) m_removeQueue.clear();
     if (m_removeQueue.isEmpty()) {
         finishRemovalBatch();
         return;
@@ -1399,12 +1591,15 @@ void FilePanel::startNextRemoval()
 
 void FilePanel::finishRemovalBatch()
 {
+    if (m_removalDialog) {m_removalDialog->deleteLater(); m_removalDialog = nullptr;}
     m_mutationInFlight = false;
     if (auto *directoryNode = directoryItemForPath(m_currentPath)) {
         directoryNode->setData(0, kDirectoryLoadedRole, false);
         requestDirectoryNode(directoryNode);
     }
-    if (m_removeFailures.isEmpty()) {
+    if (m_removeCanceled) {
+        m_postRefreshStatus = QStringLiteral("  已停止后续删除 · 已完成 %1 个选中项目；部分内容可能已删除，无法恢复").arg(m_removeSucceeded);
+    } else if (m_removeFailures.isEmpty()) {
         m_postRefreshStatus = QStringLiteral("  已删除 %1 个项目").arg(m_removeSucceeded);
     } else {
         m_postRefreshStatus = QStringLiteral("  删除完成：成功 %1，失败 %2 · %3")
@@ -1456,7 +1651,7 @@ QString FilePanel::normalizePath(const QString &path)
 {
     auto value = path.trimmed();
     if (value.isEmpty()) return QStringLiteral("/");
-    if (!value.startsWith(QLatin1Char('/'))) value.prepend(QLatin1Char('/'));
+    if (!QDir::isAbsolutePath(value)) value.prepend(QLatin1Char('/'));
     return QDir::cleanPath(value);
 }
 

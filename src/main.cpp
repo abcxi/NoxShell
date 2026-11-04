@@ -85,6 +85,9 @@ int main(int argc, char *argv[])
     noxshell::ui::MainWindow window(screenshotDatabase);
     app.setMainWindow(&window);
     window.show();
+    if (screenshotPath.isEmpty()) {
+        QTimer::singleShot(0, &window, [&window] { window.initializeStartup(); });
+    }
     if (!screenshotPath.isEmpty()) {
         QTimer::singleShot(1000, &app, [&app, &window, screenshotPath] {
             const auto saved = window.grab().save(screenshotPath);

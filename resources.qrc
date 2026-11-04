@@ -15,6 +15,7 @@
         <file>assets/monitor-collapse.svg</file>
         <file>assets/monitor-expand.svg</file>
         <file>assets/add.svg</file>
+        <file>assets/home.svg</file>
         <file>assets/copy.svg</file>
         <file>assets/copy-image.svg</file>
         <file>assets/transfer-queue.svg</file>
@@ -22,6 +23,7 @@
         <file>assets/file-up.svg</file>
         <file>assets/file-path-edit.svg</file>
         <file>assets/file-refresh.svg</file>
+        <file>assets/executable-file.svg</file>
         <file>assets/command-history.svg</file>
         <file>assets/file-panel-hide.svg</file>
         <file>assets/file-panel-show.svg</file>

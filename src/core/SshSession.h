@@ -14,12 +14,15 @@
 #include <QFile>
 
 #include <optional>
+#include "LocalHost.h"
+#include <functional>
 
 namespace noxshell {
 
 class Libssh2Worker;
 class ServerRepository;
 class CredentialStore;
+class LocalAgentProcess;
 
 class SshSession final : public QObject {
     Q_OBJECT
@@ -58,6 +61,7 @@ public:
     void createDirectory(const QString &path);
     void renamePath(const QString &sourcePath, const QString &destinationPath);
     void removePath(const QString &path, bool directory);
+    void cancelRemoval();
     void changePermissions(const QString &path, quint32 permissions, bool recursive = false,
         PermissionScope scope = PermissionScope::FilesAndDirectories);
     void approveHostKey(bool approved);
@@ -121,6 +125,19 @@ private slots:
     void handlePasswordRejected(quint64 generation);
 
 private:
+    bool isLocal() const { return m_profile.connectionMode == ConnectionMode::Local; }
+    void connectLocal();
+    void postLocal(std::function<local::Result(const local::Cancellation &)> job,
+                   std::function<void(const local::Result &)> done);
+    void localMutation(RemoteFileOperation operation, const QString &path, const QString &destination = {}, quint32 mode = 0, bool recursive = false);
+    LocalAgentProcess *m_localProcess{};
+    int m_terminalColumns{100}, m_terminalRows{30};
+    local::Cancellation m_localActive;
+    local::Cancellation m_localTransfer;
+    local::Cancellation m_localRemoval;
+    local::Cancellation m_localTool;
+    std::shared_ptr<std::optional<LinuxMetricsSnapshot>> m_localSnapshot;
+    QElapsedTimer m_localProcessClock, m_localDiskClock;
     void connectToImpl(const ServerProfile &profile, bool suppliedSecret = false, bool remember = false);
     void rememberSuccessfulCredential();
     bool m_waitingForPassword{false};
@@ -159,6 +176,7 @@ private:
     quint32 m_directoryGeneration{1};
     quint32 m_directoryRequestSerial{};
     QHash<QString, quint64> m_pendingDirectories;
+    QString m_resolvedHomePath;
     quint64 m_directorySizeRequest{};
     quint64 m_serverToolRequest{};
     bool m_agentCommandRequest{};
