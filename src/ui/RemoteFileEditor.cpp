@@ -6,6 +6,7 @@
 #include "SearchMarkerScrollBar.h"
 
 #include <QCloseEvent>
+#include <QContextMenuEvent>
 #include <QFileInfo>
 #include <QFrame>
 #include <QFontDatabase>
@@ -13,6 +14,7 @@
 #include <QLabel>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPalette>
 #include <QPainter>
@@ -25,7 +27,6 @@
 #include <QShowEvent>
 #include <QSignalBlocker>
 #include <QStackedWidget>
-#include <QStyle>
 #include <QTabBar>
 #include <QSyntaxHighlighter>
 #include <QTextBlock>
@@ -36,6 +37,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <utility>
 
 namespace noxshell::ui {
@@ -196,10 +198,16 @@ public:
         }
         codeFont.setStyleHint(QFont::Monospace);
         setFont(codeFont);
-        // An application-wide * font rule otherwise replaces the fixed font
-        // during style polish, after the initial gutter has been measured.
-        setStyleSheet(QStringLiteral("QPlainTextEdit#remoteFileEditorText { font-family: \"%1\"; font-size: 14px; }")
-            .arg(codeFont.family()));
+        // Override the application-wide font rule, using the same point size
+        // as the terminal so Qt measures the editor text and gutter together.
+        const auto updateFontSize = [this, family = codeFont.family()] {
+            setStyleSheet(QStringLiteral("QPlainTextEdit#remoteFileEditorText { font-family: \"%1\"; font-size: %2pt; }")
+                .arg(family).arg(AppSettings::value(QStringLiteral("terminal/fontSize")).toInt()));
+        };
+        updateFontSize();
+        connect(AppSettings::instance(), &AppSettings::changed, this, [updateFontSize](const QString &key) {
+            if (key.isEmpty() || key == QStringLiteral("terminal/fontSize")) updateFontSize();
+        });
         setFrameShape(QFrame::NoFrame);
         document()->setDocumentMargin(10);
         setLineWrapMode(QPlainTextEdit::NoWrap);
@@ -338,6 +346,21 @@ protected:
         updateLineNumberAreaWidth();
         updateExtraSelections();
         if (m_highlighter) m_highlighter->updateTheme();
+    }
+
+    void contextMenuEvent(QContextMenuEvent *event) override
+    {
+        const std::unique_ptr<QMenu> menu(createStandardContextMenu(event->pos()));
+        menu->addSeparator();
+        auto *wrap = menu->addAction(QStringLiteral("自动换行"));
+        wrap->setObjectName(QStringLiteral("remoteFileEditorWrapAction"));
+        wrap->setCheckable(true);
+        wrap->setChecked(lineWrapMode() == QPlainTextEdit::WidgetWidth);
+        connect(wrap, &QAction::toggled, this, [this](bool enabled) {
+            setLineWrapMode(enabled ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
+        });
+        menu->exec(event->globalPos());
+        event->accept();
     }
 
     void keyPressEvent(QKeyEvent *event) override
@@ -486,11 +509,10 @@ struct RemoteFileEditor::Document {
 RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QString remotePath, QWidget *parent)
     : QWidget(parent)
     , m_session(session)
-    , m_serverName(std::move(serverName))
 {
     setObjectName(QStringLiteral("remoteFileEditor"));
     setAttribute(Qt::WA_DeleteOnClose);
-    setWindowTitle(QStringLiteral("%1 · 文件编辑").arg(m_serverName));
+    setWindowTitle(QStringLiteral("%1 · 文件编辑").arg(serverName));
     resize(1000, 720);
     setMinimumSize(300, 150);
 
@@ -506,65 +528,6 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
     m_tabs->setDocumentMode(true);
     m_tabs->setDrawBase(false);
     m_tabs->setElideMode(Qt::ElideMiddle);
-
-    auto *toolbar = new QFrame;
-    toolbar->setObjectName(QStringLiteral("remoteFileEditorToolbar"));
-    auto *toolbarLayout = new QHBoxLayout(toolbar);
-    toolbarLayout->setContentsMargins(14, 8, 12, 8);
-    toolbarLayout->setSpacing(8);
-    m_pathDisplay = new ElidedLabel;
-    m_pathDisplay->setObjectName(QStringLiteral("remoteFileEditorPath"));
-    m_documentState = new QLabel;
-    m_documentState->setObjectName(QStringLiteral("remoteFileEditorState"));
-    const auto tool = [&](const QString &name, const QString &text, const QString &hint) {
-        auto *button = new QToolButton;
-        button->setObjectName(name);
-        button->setText(text);
-        button->setAccessibleName(hint);
-        button->setToolTip(hint);
-        button->setAutoRaise(true);
-        button->setFixedHeight(28);
-        return button;
-    };
-    m_undoButton = tool(QStringLiteral("remoteFileEditorUndo"), {}, QStringLiteral("撤销（Cmd/Ctrl+Z）"));
-    m_redoButton = tool(QStringLiteral("remoteFileEditorRedo"), {}, QStringLiteral("重做（Cmd/Ctrl+Shift+Z）"));
-    m_undoButton->setIcon(QIcon(QStringLiteral(":/assets/editor-undo.svg")));
-    m_redoButton->setIcon(QIcon(QStringLiteral(":/assets/editor-redo.svg")));
-    m_undoButton->setFixedWidth(28);
-    m_redoButton->setFixedWidth(28);
-    auto *findButton = tool(QStringLiteral("remoteFileEditorFind"), QStringLiteral("查找"), QStringLiteral("查找 / 替换（Cmd/Ctrl+F）"));
-    m_findButton = findButton;
-    findButton->setIcon(QIcon(QStringLiteral(":/assets/editor-find.svg")));
-    findButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    m_wrapButton = tool(QStringLiteral("remoteFileEditorWrap"), QStringLiteral("自动换行"), QStringLiteral("自动换行（仅改变显示，不修改文件）"));
-    m_wrapButton->setCheckable(true);
-    m_saveButton = new QPushButton(QStringLiteral("保存"));
-    m_saveButton->setObjectName(QStringLiteral("remoteFileEditorSave"));
-    m_saveButton->setToolTip(QStringLiteral("保存到当前连接（Cmd/Ctrl+S）"));
-    m_saveButton->setAutoDefault(false);
-    m_saveButton->setDefault(false);
-    m_saveButton->setFixedHeight(28);
-    m_saveButton->setFixedWidth(70);
-    toolbarLayout->addWidget(m_pathDisplay, 1);
-    toolbarLayout->addWidget(m_documentState);
-    toolbarLayout->addSpacing(4);
-    toolbarLayout->addWidget(m_undoButton);
-    toolbarLayout->addWidget(m_redoButton);
-    toolbarLayout->addWidget(findButton);
-    toolbarLayout->addWidget(m_wrapButton);
-    toolbarLayout->addWidget(m_saveButton);
-    connect(m_undoButton, &QToolButton::clicked, this, [this] {
-        if (auto *document = activeDocument()) document->editor->undo();
-    });
-    connect(m_redoButton, &QToolButton::clicked, this, [this] {
-        if (auto *document = activeDocument()) document->editor->redo();
-    });
-    connect(findButton, &QToolButton::clicked, this, [this] { showFindPanel(false); });
-    connect(m_wrapButton, &QToolButton::toggled, this, [this](bool wrap) {
-        if (auto *document = activeDocument())
-            document->editor->setLineWrapMode(wrap ? QPlainTextEdit::WidgetWidth : QPlainTextEdit::NoWrap);
-    });
-    connect(m_saveButton, &QPushButton::clicked, this, [this] { saveDocument(activeDocument()); });
 
     m_findPanel = new QFrame;
     m_findPanel->setObjectName(QStringLiteral("remoteFileFindPanel"));
@@ -651,13 +614,11 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
     connect(m_expandButton, &QToolButton::clicked, this, &RemoteFileEditor::expansionRequested);
     tabRow->addWidget(m_expandButton);
     layout->addLayout(tabRow);
-    layout->addWidget(toolbar);
     layout->addWidget(m_findPanel);
     layout->addWidget(m_stack, 1);
 
     connect(m_tabs, &QTabBar::currentChanged, this, [this](int index) {
         if (index >= 0 && index < m_stack->count()) m_stack->setCurrentIndex(index);
-        updateChrome();
         if (m_findPanel && m_findPanel->isVisible() && !m_findEdit->text().isEmpty()) findNext(false);
     });
     connect(m_tabs, &QTabBar::tabMoved, this, [this](int from, int to) {
@@ -666,7 +627,6 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
         m_documents.insert(to, document);
         m_stack->insertWidget(to, document->page);
         m_stack->setCurrentIndex(m_tabs->currentIndex());
-        updateChrome();
     });
     connect(m_tabs, &QTabBar::tabCloseRequested, this, &RemoteFileEditor::requestCloseDocument);
     connect(m_findEdit, &QLineEdit::textChanged, this, [this] {
@@ -748,7 +708,6 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
             document->editor->setEnabled(false);
             document->status->setText(QStringLiteral("%1 · 连接已断开：%2").arg(document->path, message));
         }
-        updateChrome();
     });
 
     auto *closeShortcut = new QShortcut(QKeySequence::Close, this);
@@ -778,7 +737,6 @@ RemoteFileEditor::RemoteFileEditor(SshSession *session, QString serverName, QStr
     connect(m_hideFindShortcut, &QShortcut::activated, this, &RemoteFileEditor::hideFindPanel);
 
     openFile(remotePath);
-    updateChrome();
 }
 
 RemoteFileEditor::~RemoteFileEditor()
@@ -831,7 +789,6 @@ void RemoteFileEditor::openFile(const QString &remotePath)
     updateTab(document);
     installCloseButton(index);
     m_tabs->setCurrentIndex(index);
-    updateChrome();
 
     document->autoSave = new QTimer(document->page);
     document->autoSave->setSingleShot(true);
@@ -859,8 +816,6 @@ void RemoteFileEditor::openFile(const QString &remotePath)
     });
     connect(document->editor, &QPlainTextEdit::cursorPositionChanged, document->page, [this, document] { updatePosition(document); });
     connect(document->editor, &QPlainTextEdit::blockCountChanged, document->page, [this, document] { updatePosition(document); });
-    connect(document->editor, &QPlainTextEdit::undoAvailable, document->page, [this] { updateChrome(); });
-    connect(document->editor, &QPlainTextEdit::redoAvailable, document->page, [this] { updateChrome(); });
     document->editor->setSaveHandler([this, document] { saveDocument(document); });
     document->editor->setCloseHandler([this, document] {
         const int index = documentIndex(document);
@@ -1133,7 +1088,6 @@ void RemoteFileEditor::setBusy(Document *document, bool busy, const QString &mes
     const auto prefix = document->path + QStringLiteral(" · ");
     document->status->setText(message.startsWith(prefix) ? message.mid(prefix.size()) : message);
     document->editor->setEnabled(document->loaded && !busy && m_session && m_session->isConnected());
-    updateChrome();
 }
 
 void RemoteFileEditor::setDirty(Document *document, bool dirty)
@@ -1141,7 +1095,6 @@ void RemoteFileEditor::setDirty(Document *document, bool dirty)
     if (!document || document->dirty == dirty) return;
     document->dirty = dirty;
     updateTab(document);
-    updateChrome();
 }
 
 void RemoteFileEditor::updatePosition(Document *document)
@@ -1152,57 +1105,20 @@ void RemoteFileEditor::updatePosition(Document *document)
         .arg(cursor.blockNumber() + 1).arg(cursor.positionInBlock() + 1).arg(document->editor->blockCount()));
 }
 
-void RemoteFileEditor::updateChrome()
-{
-    if (!m_saveButton || !m_tabs || !m_pathDisplay) return;
-    const auto *document = activeDocument();
-    const bool ready = document && document->loaded && !document->busy
-        && m_session && m_session->isConnected();
-    m_saveButton->setEnabled(ready && document->dirty);
-    m_undoButton->setEnabled(ready && document->editor->document()->isUndoAvailable());
-    m_redoButton->setEnabled(ready && document->editor->document()->isRedoAvailable());
-    m_wrapButton->setEnabled(document && document->loaded);
-    const QSignalBlocker blocker(m_wrapButton);
-    m_wrapButton->setChecked(document && document->editor->lineWrapMode() != QPlainTextEdit::NoWrap);
-    static_cast<ElidedLabel *>(m_pathDisplay)->setText(document ? document->path : QString{});
-    m_documentState->setText(!document ? QString{} : document->busy ? QStringLiteral("处理中…")
-        : document->dirty ? QStringLiteral("未保存") : document->loaded ? QStringLiteral("已同步") : QStringLiteral("未读取"));
-    const bool dirty = document && document->dirty;
-    if (m_documentState->property("dirty").toBool() != dirty) {
-        m_documentState->setProperty("dirty", dirty);
-        m_documentState->style()->unpolish(m_documentState);
-        m_documentState->style()->polish(m_documentState);
-    }
-}
-
 void RemoteFileEditor::changeEvent(QEvent *event)
 {
     QWidget::changeEvent(event);
     if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange) {
         if (m_findPanel && m_findPanel->isVisible()) updateFindStatus();
-        updateChrome();
         if (m_expandButton) setExpanded(m_expandButton->isChecked());
     }
-}
-
-void RemoteFileEditor::resizeEvent(QResizeEvent *event)
-{
-    QWidget::resizeEvent(event);
-    if (!m_findButton || !m_saveButton) return;
-    const bool compact = width() < 600;
-    m_pathDisplay->setVisible(!compact);
-    m_documentState->setVisible(!compact);
-    m_findButton->setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
-    m_findButton->setFixedWidth(compact ? 28 : 76);
-    m_wrapButton->setText(compact ? QStringLiteral("换行") : QStringLiteral("自动换行"));
-    m_wrapButton->setFixedWidth(compact ? 44 : 84);
 }
 
 void RemoteFileEditor::updateTab(Document *document)
 {
     const int index = documentIndex(document);
     if (index < 0) return;
-    m_tabs->setTabText(index, QStringLiteral("%1 · %2").arg(m_serverName, QFileInfo(document->path).fileName()));
+    m_tabs->setTabText(index, QFileInfo(document->path).fileName());
     m_tabs->setTabIcon(index, document->dirty ? dirtyIcon() : QIcon{});
     m_tabs->setTabToolTip(index, document->path);
 }
@@ -1280,7 +1196,6 @@ void RemoteFileEditor::removeDocument(int index)
     const int next = qMin(index, m_documents.size() - 1);
     m_tabs->setCurrentIndex(next);
     m_stack->setCurrentIndex(next);
-    updateChrome();
 }
 
 void RemoteFileEditor::maybeFinishWindowClose()
@@ -1319,6 +1234,13 @@ void RemoteFileEditor::closeEvent(QCloseEvent *event)
     } else {
         event->ignore();
     }
+}
+
+bool RemoteFileEditor::hasUnsavedChanges() const
+{
+    return std::any_of(m_documents.cbegin(), m_documents.cend(), [](const Document *document) {
+        return document->dirty;
+    });
 }
 
 void RemoteFileEditor::setExpanded(bool expanded)

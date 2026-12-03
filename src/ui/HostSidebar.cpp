@@ -3,6 +3,8 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QPainter>
 #include <QResizeEvent>
 #include <QStyledItemDelegate>
@@ -20,6 +22,7 @@
 #include <QTreeWidget>
 #include <QToolButton>
 #include <QTreeWidgetItemIterator>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -35,6 +38,50 @@ constexpr int kServerIdRole = Qt::UserRole + 3;
 constexpr int kGroupItem = 1;
 constexpr int kServerItem = 2;
 const auto kNoGroupLabel = QStringLiteral("不设置分组");
+
+void showConnectionLinkHelp(QWidget *parent)
+{
+    QDialog dialog(parent);
+    dialog.setObjectName(QStringLiteral("connectionLinkHelpDialog"));
+    dialog.setWindowTitle(QStringLiteral("SSH 连接链接"));
+    dialog.setMinimumWidth(580);
+    auto *layout = new QVBoxLayout(&dialog);
+    const auto addParagraph = [&](const QString &text) {
+        auto *label = new QLabel(text);
+        label->setTextFormat(Qt::PlainText);
+        label->setWordWrap(true);
+        layout->addWidget(label);
+    };
+    addParagraph(QStringLiteral(
+        "在 macOS 上，点击 noxshell:// 链接可以唤起玄壳并打开 SSH 连接。\n\n"
+        "1. 在「凭据」页保存用户名、密码和 SSH 端口。\n"
+        "2. 把示例中的 host 换成服务器 IP 或域名，cred 换成凭据的完整名称。"
+        "name 是连接名称，group 是分组，这两项可省略。\n"
+        "3. 在支持自定义链接的工具中点击链接。如果浏览器询问是否打开玄壳，选择打开。"));
+
+    const auto example = QStringLiteral(
+        "noxshell://connect?group=动态分组&name=动态·demo&host=192.168.0.1&cred=动态");
+    auto *exampleField = new QLineEdit(example);
+    exampleField->setObjectName(QStringLiteral("connectionLinkExample"));
+    exampleField->setAccessibleName(QStringLiteral("SSH 连接链接示例"));
+    exampleField->setReadOnly(true);
+    layout->addWidget(exampleField);
+    addParagraph(QStringLiteral(
+        "按分组和连接名称查找记录。配置相同会直接打开，配置有变化时可确认覆盖，找不到时可确认新增。"));
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setText(QStringLiteral("关闭"));
+    auto *copy = buttons->addButton(QStringLiteral("复制示例"), QDialogButtonBox::ActionRole);
+    copy->setObjectName(QStringLiteral("copyConnectionLinkExample"));
+    copy->setToolTip(QStringLiteral("复制已对中文参数进行 URL 编码的链接"));
+    QObject::connect(copy, &QPushButton::clicked, &dialog, [copy, example] {
+        QApplication::clipboard()->setText(QString::fromLatin1(QUrl(example).toEncoded()));
+        copy->setText(QStringLiteral("已复制"));
+    });
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog.exec();
+}
 
 // Paint only real rows so the unused viewport stays quiet and unstriped.
 class HostRowDelegate final : public QStyledItemDelegate {
@@ -156,6 +203,20 @@ HostSidebar::HostSidebar(QVector<ServerProfile> servers, QStringList groups, QWi
     m_headerActions->setObjectName(QStringLiteral("hostHeaderActions"));
     auto *headerLayout = new QHBoxLayout(m_headerActions);
     headerLayout->setContentsMargins(0, 0, 0, 0);
+    headerLayout->setSpacing(8);
+    auto *linkHelp = new QToolButton;
+    linkHelp->setObjectName(QStringLiteral("hostConnectionLinkHelpButton"));
+    linkHelp->setText(QStringLiteral("?"));
+    linkHelp->setAccessibleName(QStringLiteral("SSH 连接链接用法"));
+    linkHelp->setToolTip(linkHelp->accessibleName());
+    linkHelp->setFixedSize(34, 34);
+    headerLayout->addWidget(linkHelp);
+    connect(linkHelp, &QToolButton::clicked, this, [this] { showConnectionLinkHelp(window()); });
+    auto *localTerminalButton = new QPushButton(QStringLiteral("本地终端"));
+    localTerminalButton->setObjectName(QStringLiteral("hostLocalTerminalButton"));
+    localTerminalButton->setFixedHeight(34);
+    headerLayout->addWidget(localTerminalButton);
+    connect(localTerminalButton, &QPushButton::clicked, this, &HostSidebar::localTerminalRequested);
     auto *addButton = new QPushButton(QStringLiteral("+ 新建连接"));
     addButton->setObjectName(QStringLiteral("hostAddButton"));
     addButton->setToolTip(QStringLiteral("新增远程连接"));

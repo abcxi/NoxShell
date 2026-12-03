@@ -18,7 +18,7 @@ class ServerToolsDialog final : public QDialog {
 public:
     explicit ServerToolsDialog(SshSession *session, QWidget *parent = nullptr);
     ~ServerToolsDialog() override;
-    void showPage(int page);
+    void showTools();
 protected:
     void closeEvent(QCloseEvent *event) override;
     void hideEvent(QHideEvent *event) override;

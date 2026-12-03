@@ -47,6 +47,7 @@ signals:
     void groupCreateRequested(const QString &name);
     void groupRenameRequested(const QString &oldName, const QString &newName);
     void groupDeleteRequested(const QString &name);
+    void localTerminalRequested();
     void addServerRequested();
     void addServerInGroupRequested(const QString &group);
     void addRdpServerRequested();

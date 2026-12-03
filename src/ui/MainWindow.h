@@ -20,6 +20,7 @@ class QToolBar;
 class QStackedWidget;
 class QSplitter;
 class QAction;
+class QUrl;
 
 namespace noxshell {
 class SshSession;
@@ -42,6 +43,7 @@ public:
     ~MainWindow() override;
     bool confirmApplicationQuit();
     void initializeStartup(const ServerProfile &localOptions = {});
+    void openConnectionLink(const QUrl &url);
     void setQuitInProgress(bool quitting) { m_quitInProgress = quitting; }
 
 protected:
@@ -57,10 +59,10 @@ private:
     QWidget *createMonitorWorkspace();
     QWidget *createStatusBar();
     void setMonitorVisible(bool visible);
+    void setConnectionPageVisible(bool visible);
     void showTerminalSettings();
     void showCredentialManager();
     void showServerManager();
-    void openSavedConnection();
     void setThemeMode(ThemeMode mode, bool persist = true);
     void updateThemePresentation();
     void updateConnectionPresentation(const QString &serverId, bool connected, const QString &message);
@@ -93,7 +95,6 @@ private:
     QPushButton *m_rdpCredentialButton{};
     ServerProfile m_pendingCredentialProfile;
     bool m_readingRdpCredentials{false};
-    QToolButton *m_monitorToggleButton{};
     QWidget *m_titlebarTabsHost{};
     QToolButton *m_settingsButton{};
     QToolButton *m_themeModeButton{};
@@ -102,6 +103,8 @@ private:
     QAction *m_darkThemeAction{};
     QToolButton *m_maximizeWindowButton{};
     QWidget *m_monitorRail{};
+    bool m_connectionPageVisible{false};
+    bool m_monitorVisibleBeforeNavigation{false};
     MetricCard *m_cpuCard{};
     MetricCard *m_memoryCard{};
     MetricCard *m_loadCard{};
@@ -127,6 +130,7 @@ private:
     bool m_nativeTitleBarControls{false};
     bool m_hiddenByClose{false};
     bool m_quitInProgress{false};
+    bool m_showingQuitConfirmation{false};
     ThemeMode m_themeMode{ThemeMode::System};
 };
 

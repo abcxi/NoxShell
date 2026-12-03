@@ -24,21 +24,22 @@
 #include <QApplication>
 #include <QActionGroup>
 #include <QClipboard>
-#include <QComboBox>
 #include <QCloseEvent>
 #include <QDebug>
 #include <QEvent>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHostAddress>
 #include <QIcon>
-#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
+#include <QScopedValueRollback>
 #include <QSettings>
 #include <QSizePolicy>
 #include <QSplitter>
@@ -48,8 +49,11 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QUuid>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 #include <QWindow>
+
+#include <algorithm>
 
 #ifdef Q_OS_WIN
 #include <qt_windows.h>
@@ -68,6 +72,19 @@ QStringList monitorEndpoint(const ServerProfile &profile)
     // Cache only non-secret routing identity, never passwords or key material.
     return {profile.id,profile.host,QString::number(profile.port),profile.user,
         QString::number(static_cast<int>(profile.connectionMode))};
+}
+
+QString normalizedSshHost(QString host)
+{
+    host = host.trimmed();
+    if (host.startsWith('[') && host.endsWith(']')) host = host.mid(1, host.size() - 2);
+    const QHostAddress address(host);
+    if (!address.isNull() && address.scopeId().isEmpty()) return address.toString();
+
+    host = QString::fromLatin1(QUrl::toAce(host)).toLower();
+    static const QRegularExpression dnsName(QStringLiteral(
+        "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.?$"));
+    return host.size() <= 254 && dnsName.match(host).hasMatch() ? host : QString{};
 }
 
 class WindowControlsToolbar final : public QToolBar {
@@ -133,14 +150,15 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
     applyApplicationTheme(m_themeMode);
     setWindowTitle(QStringLiteral("玄壳 · 远程连接管理"));
 #ifdef Q_OS_WIN
-    // Windows 使用应用内标题栏，把三枚工作区工具按钮与最小化、最大化、
+    // Windows 使用应用内标题栏，把外观和设置按钮与最小化、最大化、
     // 关闭按钮合并为一行；macOS 继续使用原生标题栏附件。
     setWindowFlag(Qt::FramelessWindowHint, true);
 #endif
     setMinimumSize(1180, 720);
     resize(1440, 900);
     connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
-        if (state != Qt::ApplicationActive || !m_hiddenByClose || m_quitInProgress) return;
+        if (state != Qt::ApplicationActive || !m_hiddenByClose || m_quitInProgress
+            || m_showingQuitConfirmation) return;
         m_hiddenByClose = false;
         setWindowState(windowState() & ~Qt::WindowMinimized);
         show();
@@ -214,13 +232,6 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
         m_titlebarTabsHost->layout()->addWidget(tabs);
     }
 
-    connect(m_terminalWorkspace, &TerminalWorkspace::savedConnectionRequested, this, &MainWindow::openSavedConnection);
-
-    if (m_monitorToggleButton) {
-        connect(m_monitorToggleButton, &QToolButton::clicked, this, [this] {
-            setMonitorVisible(m_monitorRail->isHidden());
-        });
-    }
 #ifdef Q_OS_MACOS
     if (m_nativeTitleBarControls) {
         m_terminalWorkspace->setNativeTitlebarTabs(true);
@@ -230,31 +241,23 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
         QTimer::singleShot(0, this, [this] {
             const auto install = [this] {
                 return installMacTitleBarControls(this,
-                    [this] { openSavedConnection(); },
                     [this] { showServerManager(); },
-                    [this] { m_terminalWorkspace->openLocalTerminal(); },
-                    [this] { setMonitorVisible(m_monitorRail->isHidden()); },
                     [this] { showTerminalSettings(); },
                     [this](int mode) { setThemeMode(static_cast<ThemeMode>(mode)); },
                     static_cast<int>(m_themeMode));
             };
             if (install()) {
                 updateMacTitleBarSessionTabs(this, m_terminalWorkspace->sessionTabs());
-                updateMacTitleBarControls(this, m_monitorRail && m_monitorRail->isVisible(), static_cast<int>(m_themeMode));
                 qInfo().noquote() << QStringLiteral("macOS 原生标题栏控件已安装");
             } else {
                 QTimer::singleShot(100, this, [this] {
                     const bool installed = installMacTitleBarControls(this,
-                        [this] { openSavedConnection(); },
                         [this] { showServerManager(); },
-                        [this] { m_terminalWorkspace->openLocalTerminal(); },
-                        [this] { setMonitorVisible(m_monitorRail->isHidden()); },
                         [this] { showTerminalSettings(); },
                         [this](int mode) { setThemeMode(static_cast<ThemeMode>(mode)); },
                         static_cast<int>(m_themeMode));
                     if (installed) {
                         updateMacTitleBarSessionTabs(this, m_terminalWorkspace->sessionTabs());
-                        updateMacTitleBarControls(this, m_monitorRail && m_monitorRail->isVisible(), static_cast<int>(m_themeMode));
                         qInfo().noquote() << QStringLiteral("macOS 原生标题栏控件已安装");
                     }
                     else qWarning().noquote() << QStringLiteral("macOS 原生标题栏控件安装失败");
@@ -353,14 +356,6 @@ QToolBar *MainWindow::createWindowToolbar()
     toolbar->setIconSize(QSize(20, 20));
     toolbar->setFixedHeight(36);
 
-    m_monitorToggleButton = new QToolButton;
-    m_monitorToggleButton->setObjectName(QStringLiteral("monitorToggleButton"));
-    m_monitorToggleButton->setIcon(QIcon(QStringLiteral(":/assets/monitor-collapse.svg")));
-    m_monitorToggleButton->setIconSize(QSize(20, 20));
-    m_monitorToggleButton->setFixedSize(30, 28);
-    m_monitorToggleButton->setToolTip(QStringLiteral("隐藏实时监控栏"));
-    m_monitorToggleButton->setAccessibleName(QStringLiteral("隐藏实时监控栏"));
-
     m_settingsButton = new QToolButton;
     m_settingsButton->setObjectName(QStringLiteral("terminalSettingsButton"));
     m_settingsButton->setIcon(QIcon(QStringLiteral(":/assets/settings.svg")));
@@ -404,7 +399,6 @@ QToolBar *MainWindow::createWindowToolbar()
     tabsLayout->setContentsMargins(0, 0, 0, 0);
     tabsLayout->setSpacing(0);
     toolbar->addWidget(m_titlebarTabsHost);
-    toolbar->addWidget(m_monitorToggleButton);
     toolbar->addWidget(m_themeModeButton);
     toolbar->addWidget(m_settingsButton);
 
@@ -527,7 +521,7 @@ void MainWindow::updateThemePresentation()
     }
 #ifdef Q_OS_MACOS
     if (m_nativeTitleBarControls) {
-        updateMacTitleBarControls(this, m_monitorRail && m_monitorRail->isVisible(), static_cast<int>(m_themeMode));
+        updateMacTitleBarTheme(this, static_cast<int>(m_themeMode));
     }
 #endif
 }
@@ -535,18 +529,21 @@ void MainWindow::updateThemePresentation()
 void MainWindow::setMonitorVisible(bool visible)
 {
     if (!m_monitorRail) return;
+    if (!m_connectionPageVisible) visible = false;
     m_monitorRail->setVisible(visible);
-    const auto action = visible ? QStringLiteral("隐藏实时监控栏") : QStringLiteral("显示实时监控栏");
-    if (m_monitorToggleButton) {
-        m_monitorToggleButton->setIcon(QIcon(visible
-                ? QStringLiteral(":/assets/monitor-collapse.svg")
-                : QStringLiteral(":/assets/monitor-expand.svg")));
-        m_monitorToggleButton->setToolTip(action);
-        m_monitorToggleButton->setAccessibleName(action);
-    }
-#ifdef Q_OS_MACOS
-    if (m_nativeTitleBarControls) updateMacTitleBarControls(this, visible, static_cast<int>(m_themeMode));
-#endif
+    if (m_terminalWorkspace) m_terminalWorkspace->setMonitorVisible(visible);
+}
+
+void MainWindow::setConnectionPageVisible(bool visible)
+{
+    if (m_connectionPageVisible == visible) return;
+    if (!visible) m_monitorVisibleBeforeNavigation = m_monitorRail && !m_monitorRail->isHidden();
+    m_connectionPageVisible = visible;
+    // Suppress presentation only: keep each session and its monitor snapshot.
+    // Home/Settings transitions must not overwrite the saved preference.
+    setMonitorVisible(visible && m_monitorVisibleBeforeNavigation && m_monitorPage);
+    if (m_sampleStatus) m_sampleStatus->setVisible(visible);
+    if (auto *safety = findChild<QLabel *>(QStringLiteral("connectionSafetyLabel"))) safety->setVisible(visible);
 }
 
 QWidget *MainWindow::createWorkspace()
@@ -591,7 +588,7 @@ QWidget *MainWindow::createMetricStrip()
     auto *identity = new QFrame;
     identity->setObjectName(QStringLiteral("monitorIdentity"));
     auto *identityLayout = new QVBoxLayout(identity);
-    identityLayout->setContentsMargins(10, 10, 10, 9);
+    identityLayout->setContentsMargins(11, 6, 10, 6);
     identityLayout->setSpacing(5);
     auto *titleRow = new QHBoxLayout;
     titleRow->setSpacing(2);
@@ -617,7 +614,6 @@ QWidget *MainWindow::createMetricStrip()
     titleRow->addWidget(m_serverLatency);
     titleRow->addWidget(m_onlineBadge);
     identityLayout->addLayout(titleRow);
-    railLayout->addWidget(identity);
     connect(copyAddress, &QToolButton::clicked, this, [this] {
         if (!m_currentServer.host.isEmpty()) QApplication::clipboard()->setText(m_currentServer.host);
     });
@@ -630,7 +626,7 @@ QWidget *MainWindow::createMetricStrip()
     auto *content = new QWidget;
     content->setObjectName(QStringLiteral("monitorScrollContent"));
     auto *layout = new QVBoxLayout(content);
-    layout->setContentsMargins(10, 7, 10, 10);
+    layout->setContentsMargins(10, 8, 10, 10);
     layout->setSpacing(10);
 
     m_cpuCard = new MetricCard(QStringLiteral("CPU"), QColor(QStringLiteral("#006EFF")));
@@ -645,6 +641,7 @@ QWidget *MainWindow::createMetricStrip()
     summaryLayout->setContentsMargins(0, 0, 0, 0);
     summaryLayout->setSpacing(0);
     summaryLayout->setSizeConstraint(QLayout::SetMinimumSize);
+    summaryLayout->addWidget(identity);
 
     auto *systemInfo = new QFrame;
     systemInfo->setObjectName(QStringLiteral("monitorSystemSummary"));
@@ -707,8 +704,16 @@ QWidget *MainWindow::createTerminalWorkspace()
         if (changed) m_sidebar->refreshServers(saved);
     });
     layout->addWidget(m_terminalWorkspace);
+    connect(m_terminalWorkspace, &TerminalWorkspace::monitorVisibilityRequested,
+        this, &MainWindow::setMonitorVisible);
     connect(m_terminalWorkspace, &TerminalWorkspace::monitorSessionChanged,
         this, &MainWindow::activateMonitorSession);
+    connect(m_terminalWorkspace, &TerminalWorkspace::connectionPageVisibilityChanged,
+        this, [this, layout](bool visible) {
+            const int sideMargin = visible ? 0 : 8;
+            layout->setContentsMargins(sideMargin, 8, sideMargin, 4);
+            setConnectionPageVisible(visible);
+        });
     connect(m_terminalWorkspace, &TerminalWorkspace::latencyChanged, this,
         [this](QWidget *page, const QString &text) {
             if (page && page != m_monitorPage) return;
@@ -765,9 +770,11 @@ QWidget *MainWindow::createStatusBar()
     layout->setContentsMargins(12, 0, 12, 0);
     auto *safe = new QLabel(QStringLiteral("● 已验证主机指纹"));
     safe->setObjectName(QStringLiteral("connectionSafetyLabel"));
+    safe->setVisible(m_connectionPageVisible);
     safe->setStyleSheet(QStringLiteral("color:#008858;font-size:10px;"));
     m_sampleStatus = new QLabel(QStringLiteral("采样等待中    传输任务 0"));
     m_sampleStatus->setObjectName(QStringLiteral("mutedLabel"));
+    m_sampleStatus->setVisible(m_connectionPageVisible);
     auto *version = new QLabel(QStringLiteral("玄壳 v%1 · C++20 / Qt 6").arg(QString::fromLatin1(NOXSHELL_APP_VERSION)));
     version->setObjectName(QStringLiteral("mutedLabel"));
     layout->addWidget(safe);
@@ -900,6 +907,151 @@ void MainWindow::releaseSession(SshSession *session)
     if (m_session == session) {
         m_session = nullptr;
     }
+}
+
+void MainWindow::openConnectionLink(const QUrl &url)
+{
+    if (m_quitInProgress) return;
+    m_hiddenByClose = false;
+    if (isMinimized()) setWindowState(windowState() & ~Qt::WindowMinimized);
+    show();
+    raise();
+    activateWindow();
+
+    const auto invalid = [this](const QString &message) {
+        QMessageBox::warning(this, QStringLiteral("无法打开 SSH 链接"), message);
+    };
+    const auto badFormat = QStringLiteral("请使用 noxshell://connect 链接，并填写 host 和 cred。可选参数为 name 和 group。");
+    if (!url.isValid() || url.scheme() != QStringLiteral("noxshell")
+        || url.authority() != QStringLiteral("connect") || url.hasFragment()
+        || (!url.path().isEmpty() && url.path() != QStringLiteral("/"))) {
+        invalid(badFormat);
+        return;
+    }
+    QHash<QString, QString> fields;
+    for (const auto &[key, raw] : QUrlQuery(url).queryItems(QUrl::FullyDecoded)) {
+        if ((key != "host" && key != "cred" && key != "name" && key != "group")
+            || fields.contains(key) || raw.size() > 255
+            || std::any_of(raw.cbegin(), raw.cend(), [](QChar ch) {
+                return ch.category() == QChar::Other_Control || ch.category() == QChar::Other_Format
+                    || ch.category() == QChar::Separator_Line || ch.category() == QChar::Separator_Paragraph
+                    || ch == QChar::ReplacementCharacter;
+            })) {
+            invalid(badFormat);
+            return;
+        }
+        fields.insert(key, raw.trimmed());
+    }
+    const auto host = normalizedSshHost(fields.value(QStringLiteral("host")));
+    const auto credentialName = fields.value(QStringLiteral("cred"));
+    if (!fields.contains(QStringLiteral("host")) || credentialName.isEmpty()) {
+        invalid(badFormat);
+        return;
+    }
+    if (host.isEmpty()) {
+        invalid(QStringLiteral("host 必须是 IP 地址或域名。SSH 端口从凭据读取。"));
+        return;
+    }
+
+    const auto entries = m_repository->loadSavedCredentials();
+    if (!m_repository->lastError().isEmpty()) {
+        invalid(QStringLiteral("读取本机凭据列表失败。"));
+        return;
+    }
+    const SavedCredential *credential = nullptr;
+    for (const auto &entry : entries) {
+        if (entry.name != credentialName) continue;
+        if (credential) {
+            invalid(QStringLiteral("有多条同名凭据。请先在凭据页使用不同名称。"));
+            return;
+        }
+        credential = &entry;
+    }
+    if (!credential || credential->credentialRef.isEmpty()) {
+        invalid(QStringLiteral("找不到链接指定的凭据，请核对凭据页中的名称。"));
+        return;
+    }
+    ServerProfile profile;
+    profile.connectionMode = ConnectionMode::Ssh;
+    profile.os = QStringLiteral("linux");
+    profile.host = host;
+    profile.port = credential->port;
+    profile.user = credential->user;
+    profile.credentialRef = credential->credentialRef;
+    profile.group = fields.value(QStringLiteral("group"));
+    profile.name = fields.value(QStringLiteral("name"));
+    if (profile.name.isEmpty()) profile.name = host;
+    const auto matchingServers = [this, &profile] {
+        auto servers = m_repository->loadServers();
+        servers.removeIf([&profile](const ServerProfile &saved) {
+            return saved.group != profile.group || saved.name != profile.name;
+        });
+        return servers;
+    };
+    const auto matches = matchingServers();
+    if (!m_repository->lastError().isEmpty()) {
+        invalid(QStringLiteral("读取服务器列表失败。"));
+        return;
+    }
+    if (matches.size() > 1) {
+        invalid(QStringLiteral("同一分组下有多条同名连接。请在服务器列表中为这些连接设置不同名称。"));
+        return;
+    }
+    const bool updating = !matches.isEmpty();
+    const auto sameConnection = [](const ServerProfile &a, const ServerProfile &b) {
+        return a.connectionMode == b.connectionMode && a.authentication == b.authentication
+            && normalizedSshHost(a.host) == normalizedSshHost(b.host) && a.port == b.port && a.user == b.user
+            && a.credentialRef == b.credentialRef && a.privateKeyPath == b.privateKeyPath
+            && a.publicKeyPath == b.publicKeyPath;
+    };
+    if (updating) {
+        const auto &saved = matches.first();
+        if (sameConnection(saved, profile)) {
+            connectToServer(saved);
+            return;
+        }
+        profile.id = saved.id;
+        if (saved.connectionMode == ConnectionMode::Ssh) profile.os = saved.os;
+    }
+
+    // The destination and saved credential can change even for an existing name.
+    const auto action = updating ? QStringLiteral("覆盖并连接") : QStringLiteral("保存并连接");
+    QMessageBox confirm(QMessageBox::Question,
+        updating ? QStringLiteral("通过链接更新 SSH 连接") : QStringLiteral("通过链接新建 SSH 连接"),
+        QStringLiteral("%1“%2”？\n分组：%3\n主机：%4\nSSH 端口：%5\n用户名：%6\n凭据：%7")
+            .arg(action, profile.name, profile.group.isEmpty() ? QStringLiteral("未分组") : profile.group, profile.host)
+            .arg(profile.port).arg(profile.user, credential->name),
+        QMessageBox::Yes | QMessageBox::Cancel, this);
+    confirm.setObjectName(QStringLiteral("connectionLinkConfirmation"));
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.button(QMessageBox::Yes)->setText(action);
+    confirm.setDefaultButton(QMessageBox::Cancel);
+    if (confirm.exec() != QMessageBox::Yes) return;
+    const auto current = m_repository->loadSavedCredentials();
+    if (std::none_of(current.cbegin(), current.cend(), [credential](const SavedCredential &entry) {
+            return entry.id == credential->id && entry.name == credential->name && entry.user == credential->user
+                && entry.credentialRef == credential->credentialRef && entry.port == credential->port;
+        })) {
+        invalid(QStringLiteral("凭据已发生变化，请重新打开链接。"));
+        return;
+    }
+    const auto latest = matchingServers();
+    if (!m_repository->lastError().isEmpty() || latest.size() != matches.size()
+        || (updating && (latest.first().id != profile.id || !sameConnection(latest.first(), matches.first())))) {
+        invalid(QStringLiteral("连接记录已发生变化，请重新打开链接。"));
+        return;
+    }
+    if (!m_repository->saveServer(profile)) {
+        invalid(QStringLiteral("无法保存链接中的服务器。"));
+        return;
+    }
+    if (updating) {
+        if (!m_sidebar->updateServer(profile)) m_sidebar->addServer(profile);
+        m_terminalWorkspace->updateServer(profile);
+    } else {
+        m_sidebar->addServer(profile);
+    }
+    connectToServer(profile);
 }
 
 void MainWindow::connectToServer(const ServerProfile &profile)
@@ -1074,29 +1226,6 @@ bool MainWindow::persistProfile(ServerProfile &profile, bool preserveEmptySecret
     return true;
 }
 
-void MainWindow::openSavedConnection()
-{
-    const auto servers = m_sidebar->servers();
-    if (servers.isEmpty()) {
-        showServerManager();
-        return;
-    }
-    QStringList choices;
-    for (const auto &server : servers)
-        choices.append(QStringLiteral("%1  ·  %2:%3").arg(server.name, server.host).arg(server.port));
-    QInputDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("打开连接会话"));
-    dialog.setLabelText(QStringLiteral("选择已保存的服务器"));
-    dialog.setComboBoxItems(choices);
-    dialog.setComboBoxEditable(false);
-    dialog.setOkButtonText(QStringLiteral("连接"));
-    dialog.setCancelButtonText(QStringLiteral("取消"));
-    if (dialog.exec() != QDialog::Accepted) return;
-    const auto *picker = dialog.findChild<QComboBox *>();
-    const int index = picker ? picker->currentIndex() : -1;
-    if (index >= 0 && index < servers.size()) connectToServer(servers.at(index));
-}
-
 void MainWindow::addServer()
 {
     addServerInGroup(QString{});
@@ -1256,6 +1385,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
 bool MainWindow::confirmApplicationQuit()
 {
     if (!AppSettings::value("general/confirmClose").toBool()) return true;
+    const QScopedValueRollback showingConfirmation(m_showingQuitConfirmation, true);
     QMessageBox dialog(QMessageBox::Question, QStringLiteral("确认退出玄壳"),
         QStringLiteral("退出将断开所有 SSH 会话、停止进行中的传输，并结束本地终端及其进程组。\n确认退出程序？"),
         QMessageBox::Yes | QMessageBox::Cancel, this);
@@ -1264,11 +1394,18 @@ bool MainWindow::confirmApplicationQuit()
     dialog.button(QMessageBox::Cancel)->setText(QStringLiteral("取消"));
     dialog.setDefaultButton(QMessageBox::Cancel);
     dialog.setEscapeButton(QMessageBox::Cancel);
+    dialog.setWindowModality(Qt::ApplicationModal);
+    dialog.setWindowFlag(Qt::WindowStaysOnTopHint);
+    dialog.show();
+#ifdef Q_OS_MACOS
+    if (QApplication::platformName() == QStringLiteral("cocoa")) bringMacDialogToFront(&dialog);
+#endif
     return dialog.exec() == QMessageBox::Yes;
 }
 
 void MainWindow::requestMetrics()
 {
+    if (!m_connectionPageVisible) return;
     if (!AppSettings::value("general/serverStatus").toBool()) return;
     // Keep background/minimized windows inexpensive without disconnecting SSH.
     const int interval = !isVisible() || isMinimized() || !isActiveWindow() || !m_monitorRail->isVisible() ? 5000 : 1000;

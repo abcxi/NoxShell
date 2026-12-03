@@ -24,6 +24,7 @@ class QTimer;
 namespace noxshell::ui {
 
 class SearchMarkerScrollBar;
+struct TerminalColors;
 #ifdef Q_OS_MACOS
 class MacTerminalInput;
 #endif
@@ -49,6 +50,7 @@ public:
     static QPixmap readBackgroundImage(const QString &path, QString *error = nullptr);
     void setAppearance(const TerminalAppearance &appearance);
     [[nodiscard]] TerminalAppearance appearance() const { return m_appearance; }
+    [[nodiscard]] TerminalColors paletteColors() const;
     void setCustomHighlightsEnabled(bool enabled);
     [[nodiscard]] bool customHighlightsEnabled() const { return m_customHighlightsEnabled; }
 
@@ -150,9 +152,10 @@ private:
     [[nodiscard]] ShellInputLine shellInputLine() const;
     bool moveShellCursorTo(const QPointF &position);
     void updateScrollBar(bool followBottom);
-    [[nodiscard]] QPoint documentPosition(const QPointF &position) const;
+    [[nodiscard]] QPoint documentPosition(const QPointF &position, bool allowEndOfLine = false) const;
     [[nodiscard]] bool hasSelection() const;
     [[nodiscard]] bool isSelected(int line, int column) const;
+    bool selectUrlAt(const QPoint &position);
     [[nodiscard]] QByteArray mouseReport(int button, const QPointF &position, bool release = false) const;
     [[nodiscard]] bool shouldReportMouse(Qt::KeyboardModifiers modifiers) const;
     [[nodiscard]] QByteArray keySequence(QKeyEvent *event) const;

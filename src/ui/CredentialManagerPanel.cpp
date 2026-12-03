@@ -12,6 +12,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
@@ -22,7 +23,7 @@ CredentialManagerPanel::CredentialManagerPanel(ServerRepository *repository, Cre
     setObjectName(QStringLiteral("credentialManagerPanel"));
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 16, 0, 0);
-    auto *hint = new QLabel(QStringLiteral("保存常用账号密码；新增或编辑连接时可直接选择。修改账密会应用于关联连接的下次登录。"));
+    auto *hint = new QLabel(QStringLiteral("保存常用账号密码。通过 noxshell:// 链接连接时，使用凭据中的用户名和 SSH 端口。"));
     hint->setWordWrap(true);
     hint->setObjectName(QStringLiteral("recentLoginHint"));
     layout->addWidget(hint);
@@ -38,7 +39,7 @@ CredentialManagerPanel::CredentialManagerPanel(ServerRepository *repository, Cre
     layout->addLayout(actions);
     m_list = new QTreeWidget;
     m_list->setObjectName(QStringLiteral("savedCredentialList"));
-    m_list->setHeaderLabels({QStringLiteral("名称"), QStringLiteral("用户名"), QStringLiteral("密码"), QStringLiteral("关联连接")});
+    m_list->setHeaderLabels({QStringLiteral("名称"), QStringLiteral("用户名"), QStringLiteral("端口"), QStringLiteral("密码"), QStringLiteral("关联连接")});
     m_list->setRootIsDecorated(false);
     m_list->setAlternatingRowColors(true);
     m_list->setUniformRowHeights(true);
@@ -48,6 +49,7 @@ CredentialManagerPanel::CredentialManagerPanel(ServerRepository *repository, Cre
     m_list->header()->setStretchLastSection(false);
     m_list->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     m_list->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_list->header()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
     layout->addWidget(m_list, 1);
     m_status = new QLabel;
     m_status->setObjectName(QStringLiteral("credentialManagerStatus"));
@@ -83,7 +85,8 @@ void CredentialManagerPanel::refresh()
     QHash<QString, int> uses;
     for (const auto &server : servers) if (!server.credentialRef.isEmpty()) ++uses[server.credentialRef];
     for (const auto &entry : m_entries) {
-        auto *item = new QTreeWidgetItem(m_list, {entry.name, entry.user, QStringLiteral("●●●●●●  已保存"), QString::number(uses.value(entry.credentialRef))});
+        auto *item = new QTreeWidgetItem(m_list, {entry.name, entry.user, QString::number(entry.port),
+            QStringLiteral("●●●●●●  已保存"), QString::number(uses.value(entry.credentialRef))});
         item->setData(0, Qt::UserRole, entry.id);
         if (entry.id == selected) m_list->setCurrentItem(item);
     }
@@ -113,12 +116,17 @@ void CredentialManagerPanel::edit(bool adding)
     name->setPlaceholderText(QStringLiteral("例如 生产环境 root"));
     auto *user = new QLineEdit(original.user);
     user->setObjectName(QStringLiteral("savedCredentialUser"));
+    auto *port = new QSpinBox;
+    port->setObjectName(QStringLiteral("savedCredentialPort"));
+    port->setRange(1, 65535);
+    port->setValue(original.port);
     auto *password = new QLineEdit;
     password->setObjectName(QStringLiteral("savedCredentialPassword"));
     password->setEchoMode(QLineEdit::Password);
     password->setPlaceholderText(adding ? QStringLiteral("输入密码") : QStringLiteral("●●●●●● 已保存 · 留空保留，输入替换"));
     form->addRow(QStringLiteral("名称"), name);
     form->addRow(QStringLiteral("用户名"), user);
+    form->addRow(QStringLiteral("SSH 端口"), port);
     form->addRow(QStringLiteral("密码"), password);
     auto *inputHint = new QLabel;
     configureAsciiCredentialInput(password, inputHint);
@@ -135,6 +143,7 @@ void CredentialManagerPanel::edit(bool adding)
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
         auto value = original;
         value.name = name->text(); value.user = user->text();
+        value.port = quint16(port->value());
         if (!m_manager->save(value, password->text(), adding ? nullptr : &original)) {
             status->setText(m_manager->lastError()); return;
         }

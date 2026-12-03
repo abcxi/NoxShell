@@ -15,6 +15,7 @@
 #include "TerminalView.h"
 
 #include <QHBoxLayout>
+#include <QApplication>
 #include <QIcon>
 #include <QKeyEvent>
 #include <QLabel>
@@ -25,6 +26,7 @@
 #include <QStackedLayout>
 #include <QToolButton>
 #include <QShowEvent>
+#include <QTimer>
 #include <QVBoxLayout>
 
 namespace noxshell::ui {
@@ -96,7 +98,7 @@ TerminalPanel::TerminalPanel(SshSession *session, ServerRepository *repository, 
     layout->setSpacing(0);
 
     m_output = new TerminalView;
-    auto *outputContainer = new QWidget;
+    auto *outputContainer = m_outputContainer = new QWidget;
     outputContainer->setObjectName(QStringLiteral("terminalOutputContainer"));
     auto *outputStack = new QStackedLayout(outputContainer);
     // Keep the terminal canvas away from the panel edge without consuming
@@ -198,24 +200,31 @@ TerminalPanel::TerminalPanel(SshSession *session, ServerRepository *repository, 
     outputStack->addWidget(m_loadingOverlay);
     m_loadingOverlay->hide();
 
-    m_commandHistory = new CommandHistoryPanel(repository);
+    m_commandHistory = new CommandHistoryPanel(repository, outputContainer);
+    m_commandHistory->setMinimumHeight(0);
     m_commandHistory->hide();
-    auto *closeTransientShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
-    closeTransientShortcut->setObjectName(QStringLiteral("terminalCloseTransientShortcut"));
-    closeTransientShortcut->setContext(Qt::WidgetWithChildrenShortcut);
-    closeTransientShortcut->setEnabled(false);
+    outputContainer->installEventFilter(this);
+    m_closeHistoryShortcut = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    m_closeHistoryShortcut->setObjectName(QStringLiteral("terminalCloseTransientShortcut"));
+    m_closeHistoryShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    m_closeHistoryShortcut->setEnabled(false);
 
-    auto *inputRow = new QWidget;
-    inputRow->setObjectName(QStringLiteral("terminalInputRow"));
-    auto *inputLayout = new QHBoxLayout(inputRow);
+    m_inputRow = new QWidget;
+    m_inputRow->setObjectName(QStringLiteral("terminalInputRow"));
+    auto *inputLayout = new QHBoxLayout(m_inputRow);
     inputLayout->setContentsMargins(0, 0, 5, 0);
     inputLayout->setSpacing(3);
     m_input = new QLineEdit;
     m_input->setObjectName(QStringLiteral("terminalInput"));
     m_input->setAccessibleName(QStringLiteral("命令输入"));
+    m_input->setPlaceholderText(QStringLiteral("输入命令…"));
     m_input->setEnabled(false);
     m_output->setEnabled(false);
     m_input->installEventFilter(this);
+    // The history tabs accept keyboard focus only. Route mouse focus that
+    // bubbles through the history panel back to the command input.
+    m_commandHistory->setFocusPolicy(Qt::ClickFocus);
+    m_commandHistory->setFocusProxy(m_input);
     m_completionModel=new QStringListModel(this);
     m_completer=new HistoryCompleter(m_completionModel,this);
     m_completer->setCompletionMode(QCompleter::PopupCompletion);
@@ -224,48 +233,34 @@ TerminalPanel::TerminalPanel(SshSession *session, ServerRepository *repository, 
     connect(AppSettings::instance(),&AppSettings::changed,this,[this](const QString &key){
         if(key.isEmpty() || key=="terminal/autoComplete" || key=="terminal/prediction"
             || key.startsWith("terminal/completion"))refreshCompletions();
+        if (key.isEmpty() || key == "terminal/palette") updateInputRowTheme();
     });
     refreshCompletions();
-    m_historyButton = new QToolButton;
-    m_historyButton->setObjectName(QStringLiteral("commandHistoryButton"));
-    m_historyButton->setProperty("terminalFooterButton", true);
-    m_historyButton->setProperty("terminalIconResource", QStringLiteral(":/assets/command-history.svg"));
-    m_historyButton->setIcon(terminalToolIcon(QStringLiteral(":/assets/command-history.svg")));
-    m_historyButton->setIconSize(QSize(18, 18));
-    m_historyButton->setFixedSize(29, 29);
-    m_historyButton->setCheckable(true);
-    m_historyButton->setToolTip(QStringLiteral("命令历史与收藏"));
     m_fileWorkspaceButton = new QToolButton;
     m_fileWorkspaceButton->setObjectName(QStringLiteral("fileWorkspaceToggleButton"));
     m_fileWorkspaceButton->setProperty("terminalFooterButton", true);
     m_fileWorkspaceButton->setProperty("terminalIconResource", QStringLiteral(":/assets/file-panel-hide.svg"));
-    m_fileWorkspaceButton->setIcon(terminalToolIcon(QStringLiteral(":/assets/file-panel-hide.svg")));
     m_fileWorkspaceButton->setIconSize(QSize(18, 18));
     m_fileWorkspaceButton->setFixedSize(29, 29);
     m_fileWorkspaceButton->setToolTip(QStringLiteral("隐藏文件管理"));
     inputLayout->addWidget(m_input, 1);
-    const QStringList toolNames{QStringLiteral("进程管理"), QStringLiteral("网速测试"), QStringLiteral("流量观测")};
-    const QStringList toolIcons{"process-management", "speed-test", "traffic-observation"};
-    for (int index = 0; index < toolNames.size(); ++index) {
-        auto *button = new QToolButton;
-        button->setObjectName(QStringLiteral("serverToolButton%1").arg(index));
-        button->setProperty("terminalFooterButton", true);
-        button->setToolTip(toolNames[index]); button->setAccessibleName(toolNames[index]);
-        button->setToolTipDuration(4000);
-        const auto iconResource = QStringLiteral(":/assets/%1.svg").arg(toolIcons[index]);
-        button->setProperty("terminalIconResource", iconResource);
-        button->setIcon(terminalToolIcon(iconResource));
-        button->setIconSize(QSize(18, 18)); button->setFixedSize(29, 29);
-        inputLayout->addWidget(button);
-        connect(button, &QToolButton::clicked, this, [this, index] {
-            if (!m_tools) m_tools = new ServerToolsDialog(m_session, this);
-            m_tools->showPage(index);
-        });
-    }
+    auto *tools = new QToolButton;
+    tools->setObjectName(QStringLiteral("serverToolsButton"));
+    tools->setProperty("terminalFooterButton", true);
+    tools->setProperty("terminalIconResource", QStringLiteral(":/assets/settings.svg"));
+    tools->setIconSize(QSize(18, 18));
+    tools->setFixedSize(29, 29);
+    tools->setToolTip(QStringLiteral("服务器工具"));
+    tools->setAccessibleName(tools->toolTip());
+    tools->setToolTipDuration(4000);
+    inputLayout->addWidget(tools);
+    connect(tools, &QToolButton::clicked, this, [this] {
+        if (!m_tools) m_tools = new ServerToolsDialog(m_session, this);
+        m_tools->showTools();
+    });
     auto *software = new QToolButton;
     software->setObjectName("softwareInstallButton");software->setProperty("terminalFooterButton",true);
     software->setProperty("terminalIconResource",QStringLiteral(":/assets/software-install.svg"));
-    software->setIcon(terminalToolIcon(QStringLiteral(":/assets/software-install.svg")));
     software->setIconSize(QSize(18,18));software->setFixedSize(29,29);
     software->setToolTip(QStringLiteral("软件安装"));software->setAccessibleName(QStringLiteral("软件安装"));
     software->setToolTipDuration(4000);inputLayout->addWidget(software);
@@ -274,14 +269,13 @@ TerminalPanel::TerminalPanel(SshSession *session, ServerRepository *repository, 
         if(!m_software)m_software=new SoftwareInstallDialog(m_session,this);
         m_software->showManager();
     });
-    inputLayout->addWidget(m_historyButton);
     inputLayout->addWidget(m_fileWorkspaceButton);
 
     m_input->setFixedHeight(35);
-    inputRow->setFixedHeight(35);
+    m_inputRow->setFixedHeight(35);
     layout->addWidget(outputContainer, 1);
-    layout->addWidget(m_commandHistory);
-    layout->addWidget(inputRow);
+    layout->addWidget(m_inputRow);
+    updateInputRowTheme();
 
     connect(m_input, &QLineEdit::textEdited, m_output, &TerminalView::clearSelection);
     connect(m_input, &QLineEdit::returnPressed, this, &TerminalPanel::submitCommand);
@@ -298,28 +292,41 @@ TerminalPanel::TerminalPanel(SshSession *session, ServerRepository *repository, 
         rememberCommand(command);
         emit commandSubmitted(command);
     });
-    connect(m_historyButton, &QToolButton::toggled, this, [this](bool visible) {
-        if (visible) m_commandHistory->refresh();
-        m_commandHistory->setVisible(visible);
-        m_historyButton->setToolTip(visible ? QStringLiteral("收起命令历史")
-                                            : QStringLiteral("命令历史与收藏"));
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
+        if (now == m_input && m_input->isEnabled() && isVisible() && m_commandHistory->isHidden()) {
+            m_commandHistory->refresh();
+            positionCommandHistory();
+            m_commandHistory->show();
+            m_commandHistory->raise();
+        }
+        if (m_commandHistory->isHidden()) return;
+        // A menu or dialog opened by the history can briefly take focus before
+        // becoming active. Let that transition finish before hiding its owner.
+        QTimer::singleShot(0, this, [this] {
+            const auto inHistory = [this](const QWidget *widget) {
+                for (; widget; widget = widget->parentWidget())
+                    if (widget == m_commandHistory) return true;
+                return false;
+            };
+            if (QApplication::focusWidget() == m_input || inHistory(QApplication::focusWidget())
+                || inHistory(QApplication::activePopupWidget()) || inHistory(QApplication::activeModalWidget()))
+                return;
+            m_commandHistory->hide();
+        });
     });
-    connect(m_historyButton, &QToolButton::toggled,
-        closeTransientShortcut, &QShortcut::setEnabled);
-    connect(closeTransientShortcut, &QShortcut::activated, this, [this] {
-        if (m_commandHistory && m_commandHistory->isVisible()) m_historyButton->setChecked(false);
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state != Qt::ApplicationActive) m_commandHistory->hide();
     });
-    connect(m_commandHistory, &CommandHistoryPanel::closeRequested, this, [this] {
-        m_historyButton->setChecked(false);
-    });
+    m_commandHistory->installEventFilter(this);
+    connect(m_closeHistoryShortcut, &QShortcut::activated, this, &TerminalPanel::dismissCommandHistory);
+    connect(m_commandHistory, &CommandHistoryPanel::closeRequested, this, &TerminalPanel::dismissCommandHistory);
     connect(m_commandHistory, &CommandHistoryPanel::commandSelected, this, [this](const QString &command) {
         // Selecting from history is an editing action, not execution. Replace
         // any draft already in the input, then close the history drawer so the
         // user can review or modify the selected command before pressing Enter.
         m_input->setText(command);
-        m_input->setFocus();
         m_input->setCursorPosition(m_input->text().size());
-        m_historyButton->setChecked(false);
+        dismissCommandHistory();
     });
     connect(m_commandHistory, &CommandHistoryPanel::commandExecutionRequested, this, [this](const QString &command) {
         if (!m_session || !m_session->isConnected()) return;
@@ -333,10 +340,9 @@ TerminalPanel::TerminalPanel(SshSession *session, ServerRepository *repository, 
         });
     connect(m_session, &SshSession::promptChanged, this, [this](const QString &prompt) {
         m_prompt = prompt;
-        // Keep the input hint generic; the active tab already names the host.
-        m_input->setFocus();
     });
     connect(m_session, &SshSession::connectionChanged, this, [this](bool connected, const QString &message) {
+        if (!connected) m_commandHistory->hide();
         m_input->setEnabled(connected);
         m_output->setEnabled(connected);
         if (connected) {
@@ -369,11 +375,21 @@ void TerminalPanel::setServer(const ServerProfile &profile)
 void TerminalPanel::changeEvent(QEvent *event)
 {
     QFrame::changeEvent(event);
-    if (event->type() != QEvent::PaletteChange && event->type() != QEvent::StyleChange
-        && event->type() != QEvent::ApplicationPaletteChange) return;
-    for (auto *button : findChildren<QToolButton *>()) {
+    if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange
+        || event->type() == QEvent::ApplicationPaletteChange) updateInputRowTheme();
+}
+
+void TerminalPanel::updateInputRowTheme()
+{
+    if (!m_inputRow) return;
+    const auto colors = m_output->paletteColors();
+    const auto style = terminalInputStyleSheet(colors);
+    if (m_inputRow->styleSheet() == style) return;
+    m_inputRow->setStyleSheet(style);
+    const bool dark = colors.background.lightness() < 128;
+    for (auto *button : m_inputRow->findChildren<QToolButton *>()) {
         const auto resource = button->property("terminalIconResource").toString();
-        if (!resource.isEmpty()) button->setIcon(terminalToolIcon(resource));
+        if (!resource.isEmpty()) button->setIcon(terminalToolIcon(resource, dark));
     }
 }
 
@@ -383,7 +399,7 @@ void TerminalPanel::setFileWorkspaceVisible(bool visible)
     const auto resource = visible ? QStringLiteral(":/assets/file-panel-hide.svg")
                                   : QStringLiteral(":/assets/file-panel-show.svg");
     m_fileWorkspaceButton->setProperty("terminalIconResource", resource);
-    m_fileWorkspaceButton->setIcon(terminalToolIcon(resource));
+    m_fileWorkspaceButton->setIcon(terminalToolIcon(resource, m_output->paletteColors().background.lightness() < 128));
     m_fileWorkspaceButton->setToolTip(visible ? QStringLiteral("隐藏文件管理")
                                               : QStringLiteral("显示文件管理"));
 }
@@ -426,8 +442,32 @@ void TerminalPanel::showEvent(QShowEvent *event)
     QFrame::showEvent(event);
 }
 
+void TerminalPanel::hideEvent(QHideEvent *event)
+{
+    m_commandHistory->hide();
+    QFrame::hideEvent(event);
+}
+
+void TerminalPanel::positionCommandHistory()
+{
+    const auto bounds = m_outputContainer->rect();
+    const int height = qMin(m_commandHistory->maximumHeight(), qMax(0, bounds.height() - 6));
+    m_commandHistory->setGeometry(5, bounds.height() - height, qMax(0, bounds.width() - 10), height);
+}
+
+void TerminalPanel::dismissCommandHistory()
+{
+    m_input->setFocus();
+    m_commandHistory->hide();
+}
+
 bool TerminalPanel::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == m_outputContainer && event->type() == QEvent::Resize)
+        positionCommandHistory();
+    if (watched == m_commandHistory && (event->type() == QEvent::Show || event->type() == QEvent::Hide)) {
+        m_closeHistoryShortcut->setEnabled(event->type() == QEvent::Show);
+    }
     if (watched == m_input
         && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)) {
         auto *keyEvent = static_cast<QKeyEvent *>(event);

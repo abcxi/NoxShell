@@ -21,6 +21,12 @@ void nativeProbeQuitApplication()
     [NSApp terminate:nil];
 }
 
+bool nativeProbeQuitDialogIsFront(QWidget *dialog)
+{
+    NSView *view = reinterpret_cast<NSView *>(dialog->winId());
+    return NSApp.isActive && view.window.isKeyWindow && view.window.level > NSNormalWindowLevel;
+}
+
 bool nativeProbeTerminalMarkText(QWidget *terminal, const QString &text)
 {
     NSView *view = reinterpret_cast<NSView *>(terminal->winId());
@@ -48,6 +54,19 @@ bool nativeProbeTerminalEscape(QWidget *terminal)
         NSEvent *event = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0
             timestamp:0 windowNumber:view.window.windowNumber context:nil
             characters:@"\x1b" charactersIgnoringModifiers:@"\x1b" isARepeat:NO keyCode:53];
+        [NSApp sendEvent:event];
+    }
+    return true;
+}
+
+bool nativeProbeTerminalCommandV(QWidget *terminal)
+{
+    NSView *view = reinterpret_cast<NSView *>(terminal->winId());
+    if (!view.window) return false;
+    for (auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
+        NSEvent *event = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
+            timestamp:0 windowNumber:view.window.windowNumber context:nil
+            characters:@"v" charactersIgnoringModifiers:@"v" isARepeat:NO keyCode:9];
         [NSApp sendEvent:event];
     }
     return true;
@@ -96,36 +115,19 @@ NSButton *titlebarButton(QWidget *window, const QString &identifier)
     return nil;
 }
 
-NSPopover *connectionPopover(QWidget *window)
-{
-    NSButton *button = titlebarButton(window, QStringLiteral("newConnectionButton"));
-    return button && [button.target respondsToSelector:@selector(addPopover)]
-        ? [button.target valueForKey:@"addPopover"] : nil;
-}
 } // namespace
 
 bool nativeProbeTitlebarClick(QWidget *window, const QString &identifier)
 {
     NSButton *button = titlebarButton(window, identifier);
-    if (!button) button = titlebarButton(connectionPopover(window).contentViewController.view, identifier.toNSString());
     if (!button) return false;
     [button performClick:nil];
     return true;
 }
 
-QString nativeProbeTitlebarControlTitle(QWidget *window, const QString &identifier)
+bool nativeProbeTitlebarControlExists(QWidget *window, const QString &identifier)
 {
-    NSButton *button = titlebarButton(window, identifier);
-    if (!button) button = titlebarButton(connectionPopover(window).contentViewController.view, identifier.toNSString());
-    return button ? QString::fromNSString(button.title) : QString{};
-}
-
-bool nativeProbeTitlebarControlIsCompactIcon(QWidget *window, const QString &identifier)
-{
-    NSButton *button = titlebarButton(window, identifier);
-    return button && button.title.length == 0 && button.image && button.imagePosition == NSImageOnly
-        && button.frame.size.width <= 32 && button.frame.size.height <= 28
-        && button.toolTip.length > 0 && button.accessibilityLabel.length > 0;
+    return titlebarButton(window, identifier) != nil;
 }
 
 bool nativeProbeTitlebarSelect(QWidget *window, int index, int mode)
@@ -159,11 +161,6 @@ bool nativeProbeSelectTheme(QWidget *window, int mode)
     if (mode < 0 || mode >= menu.numberOfItems) return false;
     NSMenuItem *item = [menu itemAtIndex:mode];
     return [NSApp sendAction:item.action to:item.target from:item];
-}
-
-bool nativeProbeTitlebarMenuVisible(QWidget *window)
-{
-    return connectionPopover(window).shown;
 }
 
 bool nativeProbeCaptureWindow(QWidget *window, const QString &path)

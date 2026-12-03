@@ -13,6 +13,8 @@ class QToolButton;
 class QPushButton;
 class QCheckBox;
 class QShowEvent;
+class QHideEvent;
+class QShortcut;
 
 namespace noxshell {
 class SshSession;
@@ -46,6 +48,7 @@ signals:
 protected:
     void changeEvent(QEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
@@ -55,6 +58,9 @@ private:
     void hideConnectionLoading();
     void rememberCommand(const QString &command);
     void refreshCompletions();
+    void positionCommandHistory();
+    void dismissCommandHistory();
+    void updateInputRowTheme();
     ServerRepository *m_repository{};
     QCompleter *m_completer{};
     QStringListModel *m_completionModel{};
@@ -68,8 +74,10 @@ private:
     QPushButton *m_passwordConnectButton{};
     CommandHistoryPanel *m_commandHistory{};
     TerminalView *m_output{};
+    QWidget *m_inputRow{};
     QLineEdit *m_input{};
-    QToolButton *m_historyButton{};
+    QShortcut *m_closeHistoryShortcut{};
+    QWidget *m_outputContainer{};
     QToolButton *m_fileWorkspaceButton{};
     QString m_prompt;
     QPointer<ServerToolsDialog> m_tools;

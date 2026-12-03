@@ -10,7 +10,6 @@ namespace noxshell::ui {
 SearchMarkerScrollBar::SearchMarkerScrollBar(Qt::Orientation orientation, QWidget *parent)
     : QScrollBar(orientation, parent)
 {
-    setToolTip(QStringLiteral("点击黄色标记跳转到匹配位置"));
 }
 
 void SearchMarkerScrollBar::setSearchMarkers(const QVector<qreal> &positions, int currentIndex)
@@ -19,6 +18,7 @@ void SearchMarkerScrollBar::setSearchMarkers(const QVector<qreal> &positions, in
     m_positions.reserve(positions.size());
     for (const qreal position : positions) m_positions.append(qBound<qreal>(0.0, position, 1.0));
     m_currentIndex = currentIndex >= 0 && currentIndex < m_positions.size() ? currentIndex : -1;
+    setToolTip(m_positions.isEmpty() ? QString() : QStringLiteral("点击黄色标记跳转到匹配位置"));
     update();
 }
 
@@ -27,6 +27,7 @@ void SearchMarkerScrollBar::clearSearchMarkers()
     if (m_positions.isEmpty() && m_currentIndex < 0) return;
     m_positions.clear();
     m_currentIndex = -1;
+    setToolTip({});
     update();
 }
 

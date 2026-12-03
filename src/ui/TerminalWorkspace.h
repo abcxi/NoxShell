@@ -12,6 +12,7 @@ class QStackedWidget;
 class QTabBar;
 class QTabWidget;
 class QTreeWidget;
+class QToolButton;
 class QLabel;
 class QAction;
 class QMenu;
@@ -54,6 +55,7 @@ public:
     void updateServer(const ServerProfile &profile);
     void closeServer(const QString &serverId);
     void setFileWorkspaceVisible(bool visible);
+    void setMonitorVisible(bool visible);
     void setServerManager(QWidget *manager);
     void showServerManager();
     void showCredentialManager();
@@ -61,17 +63,20 @@ public:
     void initializeStartup(const ServerProfile &localOptions = {});
     void showSettings(QWidget *page);
     [[nodiscard]] bool isHomePageVisible() const;
+    [[nodiscard]] bool isSettingsPageVisible() const;
+    [[nodiscard]] bool isConnectionPageVisible() const;
 
 signals:
-    void savedConnectionRequested();
     void sessionCountChanged(int count);
     void activeSessionChanged(const ServerProfile &profile, SshSession *session);
     void monitorSessionChanged(QWidget *tabPage, const ServerProfile &profile, SshSession *session);
+    void monitorVisibilityRequested(bool visible);
     void latencyChanged(QWidget *tabPage, const QString &text);
     void sessionClosed(SshSession *session);
     void sessionConnectionChanged(const QString &serverId, bool connected, const QString &message);
     void commandSubmitted(const QString &serverId, const QString &command);
     void homePageVisibilityChanged(bool visible);
+    void connectionPageVisibilityChanged(bool visible);
     void savedCredentialsChanged();
     void tabsChanged();
     void sessionCommandSubmitted(SshSession *session, const QString &command);
@@ -92,6 +97,8 @@ private:
     void restoreExpandedFileWorkspace();
     void closePane(QWidget *pane);
     void removePane(QWidget *pane);
+    void updateSplitBorders(QWidget *page);
+    void positionMonitorToggle();
     void updateTabPresentation(QWidget *page);
     void updateTabSelection();
     void layoutPanes(QWidget *page, const QList<QWidget *> &panes, int layout);
@@ -106,6 +113,7 @@ private:
     void closeOtherSessions(int index);
     void closeAllSessions();
     void updateWorkspaceState();
+    void publishConnectionPageVisibility();
     void refreshRecentLogins();
     void persistState();
     void publishActiveSession();
@@ -123,6 +131,7 @@ private:
     QWidget *m_serverManagerPage{};
     QWidget *m_sessionsPage{};
     QWidget *m_tabToolbar{};
+    QToolButton *m_monitorToggleButton{};
     QTreeWidget *m_recentLogins{};
     QLabel *m_recentEmptyLabel{};
     QMenu *m_tabMenu{};
@@ -137,6 +146,8 @@ private:
     bool m_confirmingClose{false};
     bool m_startupInitialized{false};
     bool m_nativeTitlebarTabs{false};
+    bool m_connectionPageVisible{false};
+    QList<QPointer<TerminalView>> m_navigationSuspendedViews;
     QPointer<QWidget> m_expandedFilePane;
     int m_expandedArea{};
     QList<QPointer<QWidget>> m_expansionHiddenWidgets;

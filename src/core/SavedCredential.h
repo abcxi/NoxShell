@@ -8,5 +8,6 @@ struct SavedCredential {
     QString name;
     QString user;
     QString credentialRef;
+    quint16 port{22};
 };
 }

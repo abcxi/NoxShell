@@ -15,7 +15,6 @@
         <file>assets/monitor-collapse.svg</file>
         <file>assets/monitor-expand.svg</file>
         <file>assets/add.svg</file>
-        <file>assets/home.svg</file>
         <file>assets/copy.svg</file>
         <file>assets/copy-image.svg</file>
         <file>assets/transfer-queue.svg</file>
@@ -33,9 +32,6 @@
         <file>assets/chevron-down.svg</file>
         <file>assets/spin-up.svg</file>
         <file>assets/spin-down.svg</file>
-        <file>assets/editor-undo.svg</file>
-        <file>assets/editor-redo.svg</file>
-        <file>assets/editor-find.svg</file>
         <file>assets/file-area-expand.svg</file>
         <file>assets/file-area-restore.svg</file>
   </qresource>

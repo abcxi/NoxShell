@@ -140,11 +140,12 @@ ServerToolsDialog::~ServerToolsDialog()
     if (m_request && m_session) m_session->cancelServerTool();
 }
 
-void ServerToolsDialog::showPage(int page)
+void ServerToolsDialog::showTools()
 {
-    const bool same = m_tabs->currentIndex() == page;
-    m_tabs->setCurrentIndex(page); show(); raise(); activateWindow();
-    if (same && !m_request) refresh();
+    show();
+    raise();
+    activateWindow();
+    if (!m_request) refresh();
 }
 void ServerToolsDialog::controls()
 {

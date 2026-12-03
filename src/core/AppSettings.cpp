@@ -217,6 +217,22 @@ void AppSettings::reset()
     for (auto it = all.cbegin(); it != all.cend(); ++it) s.remove(it.key());
     s.remove("terminal/fontFamily"); s.remove("highlight/rules"); s.sync(); emit changed({});
 }
+QStringList AppSettings::favoriteDirectories(const QString &scope)
+{
+    if (scope.isEmpty()) return {};
+    return QSettings().value(QStringLiteral("files/favoriteDirectories/") + scope).toStringList();
+}
+
+void AppSettings::setFavoriteDirectories(const QString &scope, const QStringList &paths)
+{
+    if (scope.isEmpty()) return;
+    QSettings settings;
+    const auto key = QStringLiteral("files/favoriteDirectories/") + scope;
+    if (paths.isEmpty()) settings.remove(key);
+    else settings.setValue(key, paths);
+    emit favoriteDirectoriesChanged(scope);
+}
+
 QList<HighlightRule> AppSettings::highlightRules()
 {
     const auto stored = value("highlight/rules").toByteArray();

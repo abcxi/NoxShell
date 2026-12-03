@@ -41,6 +41,7 @@ CommandHistoryPanel::CommandHistoryPanel(ServerRepository *repository, QWidget *
     scope->setToolTip(QStringLiteral("历史和收藏保存在当前设备，可在所有 SSH 主机中使用"));
     m_tabs = new QTabBar;
     m_tabs->setObjectName(QStringLiteral("commandHistoryTabs"));
+    m_tabs->setFocusPolicy(Qt::TabFocus);
     m_tabs->setExpanding(false);
     m_tabs->addTab(QStringLiteral("历史"));
     m_tabs->addTab(QStringLiteral("收藏"));

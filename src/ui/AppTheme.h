@@ -32,6 +32,8 @@ struct TerminalColors {
 };
 TerminalColors terminalColors(bool dark);
 QIcon terminalToolIcon(const QString &resource);
+QIcon terminalToolIcon(const QString &resource, bool dark);
+QString terminalInputStyleSheet(const TerminalColors &colors);
 QString applicationStyleSheet(bool dark = false);
 void applyApplicationTheme(ThemeMode mode);
 

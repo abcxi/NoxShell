@@ -17,6 +17,7 @@
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -29,7 +30,9 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QProgressDialog>
+#include <QSet>
 #include <QResizeEvent>
+#include <QScrollBar>
 #include <QPainter>
 #include <QMouseEvent>
 #include <QStandardPaths>
@@ -64,6 +67,14 @@ constexpr int kSizeRole = Qt::UserRole + 6;
 constexpr int kSizeKnownRole = Qt::UserRole + 7;
 constexpr int kSizeStateRole = Qt::UserRole + 8;
 constexpr int kSizeErrorRole = Qt::UserRole + 9;
+constexpr int kDirectoryStarColumn = 1;
+
+void updateDirectoryStar(QTreeWidgetItem *item, bool favorite)
+{
+    item->setText(kDirectoryStarColumn, favorite ? QStringLiteral("★") : QStringLiteral("☆"));
+    item->setTextAlignment(kDirectoryStarColumn, Qt::AlignCenter);
+    item->setToolTip(kDirectoryStarColumn, favorite ? QStringLiteral("取消收藏目录") : QStringLiteral("收藏目录"));
+}
 enum SizeState { UnknownSize, QueuedSize, RunningSize, ReadySize, FailedSize };
 
 // Paint vector controls only for visible rows: no per-directory widgets or timers.
@@ -85,6 +96,37 @@ bool sizeActionEnabled(const QModelIndex &index)
     return hasSizeAction(index) && state != QueuedSize && state != RunningSize;
 }
 
+class DirectorySizeSwitch final : public QCheckBox {
+public:
+    explicit DirectorySizeSwitch(QWidget *parent) : QCheckBox(parent)
+    {
+        setFixedSize(28, 22);
+        setFocusPolicy(Qt::StrongFocus);
+        setCursor(Qt::PointingHandCursor);
+    }
+
+protected:
+    bool hitButton(const QPoint &pos) const override { return rect().contains(pos); }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        auto track = palette().color(isChecked() ? QPalette::Highlight : QPalette::Text);
+        track.setAlpha(isEnabled() ? (isChecked() ? 255 : 95) : 52);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(track);
+        painter.drawRoundedRect(QRectF(1, 4, 26, 14), 7, 7);
+        painter.setBrush(palette().color(QPalette::HighlightedText));
+        painter.drawEllipse(QRectF(isChecked() ? 15 : 3, 6, 10, 10));
+        if (hasFocus()) {
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(palette().color(QPalette::Link)));
+            painter.drawRoundedRect(QRectF(0.5, 1.5, 27, 19), 8, 8);
+        }
+    }
+};
+
 class FileHeader final : public QHeaderView {
 public:
     explicit FileHeader(QWidget *parent) : QHeaderView(Qt::Horizontal, parent)
@@ -93,6 +135,23 @@ public:
         setFixedHeight(36);
         setHighlightSections(false);
         setMouseTracking(true);
+    }
+
+    QCheckBox *addDirectorySizeSwitch(QScrollBar *scrollBar)
+    {
+        m_sizeSwitch = new DirectorySizeSwitch(viewport());
+        const auto positionSwitch = [this] {
+            const int left = sectionViewportPosition(1);
+            m_sizeSwitch->move(left + 35, (viewport()->height() - m_sizeSwitch->height()) / 2);
+            m_sizeSwitch->setVisible(!isSectionHidden(1)
+                && viewport()->rect().intersects(m_sizeSwitch->geometry()));
+        };
+        connect(this, &QHeaderView::geometriesChanged, m_sizeSwitch, positionSwitch);
+        connect(this, &QHeaderView::sectionResized, m_sizeSwitch, positionSwitch);
+        connect(this, &QHeaderView::sectionMoved, m_sizeSwitch, positionSwitch);
+        connect(scrollBar, &QScrollBar::valueChanged, m_sizeSwitch, positionSwitch);
+        positionSwitch();
+        return m_sizeSwitch;
     }
 
 protected:
@@ -116,7 +175,8 @@ protected:
         labelFont.setWeight(QFont::Medium);
         painter->setFont(labelFont);
         painter->setPen(active ? palette().color(QPalette::Link) : textColor);
-        const auto labelRect = rect.adjusted(10, 0, active ? -31 : -10, -1);
+        const auto labelRect = column == 1 ? QRect(rect.left() + 7, rect.top(), 28, rect.height() - 1)
+            : rect.adjusted(10, 0, active ? -31 : -10, -1);
         painter->drawText(labelRect, Qt::AlignLeft | Qt::AlignVCenter,
             QFontMetrics(labelFont).elidedText(model()->headerData(column, orientation()).toString(),
                 Qt::ElideRight, labelRect.width()));
@@ -124,7 +184,7 @@ protected:
         divider.setAlpha(24);
         painter->setPen(divider);
         painter->drawLine(rect.right(), rect.top() + 11, rect.right(), rect.bottom() - 11);
-        if (active) {
+        if (active && (column != 1 || rect.width() >= 94)) {
             painter->setRenderHint(QPainter::Antialiasing);
             auto muted = palette().color(QPalette::Text);
             muted.setAlpha(85);
@@ -143,6 +203,9 @@ protected:
         }
         painter->restore();
     }
+
+private:
+    QCheckBox *m_sizeSwitch{};
 };
 
 class FileSizeDelegate final : public QStyledItemDelegate {
@@ -347,16 +410,23 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
     auto *editPathShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_L), this);
     editPathShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(editPathShortcut, &QShortcut::activated, m_pathEdit, &RemotePathEdit::beginEditing);
-    m_autoSize = new QCheckBox(QStringLiteral("自动计算"));
-    m_autoSize->setObjectName(QStringLiteral("fileAutoDirectorySize"));
-    m_autoSize->setToolTip(QStringLiteral("逐个计算当前列表的目录磁盘占用，默认关闭。\n低优先级，每项最多 60 秒；不跟随符号链接、不跨文件系统。\n切换目录或关闭开关会停止旧计算；扫描仍会产生磁盘 I/O。"));
-
     headerLayout->addWidget(m_statusLabel);
     headerLayout->addWidget(m_backButton);
     headerLayout->addWidget(m_upButton);
     headerLayout->addWidget(m_pathEdit, 1);
-    headerLayout->addWidget(m_autoSize);
     headerLayout->addWidget(m_refreshButton);
+    m_directoryFavoritesButton = new QToolButton;
+    m_directoryFavoritesButton->setObjectName(QStringLiteral("directoryFavoritesButton"));
+    m_directoryFavoritesButton->setText(QStringLiteral("☆"));
+    m_directoryFavoritesButton->setAccessibleName(QStringLiteral("目录收藏"));
+    m_directoryFavoritesButton->setToolTip(QStringLiteral("打开收藏的目录"));
+    m_directoryFavoritesButton->setAutoRaise(true);
+    m_directoryFavoritesButton->setFixedSize(26, 26);
+    m_directoryFavoritesMenu = new QMenu(m_directoryFavoritesButton);
+    m_directoryFavoritesMenu->setObjectName(QStringLiteral("directoryFavoritesMenu"));
+    m_directoryFavoritesMenu->setToolTipsVisible(true);
+    connect(m_directoryFavoritesButton, &QToolButton::clicked, this, &FilePanel::showDirectoryFavorites);
+    headerLayout->addWidget(m_directoryFavoritesButton);
     headerLayout->addWidget(m_transferQueueButton);
     m_expandButton = new QToolButton;
     m_expandButton->setObjectName(QStringLiteral("fileWorkspaceExpandButton"));
@@ -378,7 +448,8 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
 
     m_tree = new QTreeWidget;
     m_tree->setObjectName(QStringLiteral("remoteFileTree"));
-    m_tree->setHeader(new FileHeader(m_tree));
+    auto *fileHeader = new FileHeader(m_tree);
+    m_tree->setHeader(fileHeader);
     m_tree->setColumnCount(6);
     m_tree->setHeaderLabels({QStringLiteral("文件名"), QStringLiteral("大小"), QStringLiteral("类型"),
         QStringLiteral("修改时间"), QStringLiteral("权限"), QStringLiteral("用户/用户组")});
@@ -401,6 +472,10 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
     for (int column = 0; column < m_tree->columnCount(); ++column) m_tree->setColumnWidth(column, widths[column]);
     m_tree->headerItem()->setToolTip(0, QStringLiteral("点击按文件名升序 / 降序排列"));
     m_tree->headerItem()->setToolTip(1, QStringLiteral("点击按实际字节数升序 / 降序排列；未计算的目录排在末尾"));
+    m_autoSize = fileHeader->addDirectorySizeSwitch(m_tree->horizontalScrollBar());
+    m_autoSize->setObjectName(QStringLiteral("fileAutoDirectorySize"));
+    m_autoSize->setAccessibleName(QStringLiteral("自动计算目录大小"));
+    m_autoSize->setToolTip(QStringLiteral("点击开关，自动计算当前列表的目录大小。\n关闭开关或切换目录会停止旧计算。\n低优先级，每项最多 60 秒，不跟随符号链接、不跨文件系统。"));
     applyFileSort(m_sortIndex);
 
     auto *fileListContainer = new QWidget;
@@ -449,8 +524,15 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
 
     m_directoryTree = new QTreeWidget;
     m_directoryTree->setObjectName(QStringLiteral("remoteDirectoryTree"));
-    m_directoryTree->setColumnCount(1);
+    m_directoryTree->setColumnCount(2);
     m_directoryTree->setHeaderHidden(true);
+    m_directoryTree->header()->setStretchLastSection(false);
+    m_directoryTree->header()->setMinimumSectionSize(0);
+    m_directoryTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_directoryTree->header()->setSectionResizeMode(kDirectoryStarColumn, QHeaderView::Fixed);
+    m_directoryTree->setColumnWidth(kDirectoryStarColumn, 26);
+    m_directoryTree->viewport()->setMouseTracking(true);
+    m_directoryTree->viewport()->installEventFilter(this);
     m_directoryTree->setRootIsDecorated(true);
     m_directoryTree->setUniformRowHeights(true);
     m_directoryTree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -524,8 +606,17 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
     connect(m_directoryTree, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem *item) {
         requestDirectoryNode(item);
     });
-    connect(m_directoryTree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *item) {
-        if (!item || item->data(0, kPlaceholderRole).toBool()) return;
+    connect(AppSettings::instance(), &AppSettings::favoriteDirectoriesChanged, this, [this](const QString &scope) {
+        if (scope == directoryFavoritesScope()) refreshDirectoryFavorites();
+    });
+    auto *favoriteShortcut = new QShortcut(QKeySequence(Qt::Key_Space), m_directoryTree);
+    favoriteShortcut->setContext(Qt::WidgetShortcut);
+    favoriteShortcut->setAutoRepeat(false);
+    connect(favoriteShortcut, &QShortcut::activated, this, [this] {
+        toggleDirectoryFavorite(m_directoryTree->currentItem());
+    });
+    connect(m_directoryTree, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *item, int column) {
+        if (!item || column != 0 || item->data(0, kPlaceholderRole).toBool()) return;
         item->setExpanded(true);
         requestDirectoryNode(item);
         navigateTo(item->data(0, kPathRole).toString());
@@ -559,6 +650,7 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
         });
     connect(m_session, &SshSession::homeDirectoryResolved, this, [this](const QString &path) {
         m_initialDirectoryResolved = true;
+        m_directoryFavoritesButton->setEnabled(m_connected);
         m_homePath = normalizePath(path);
         m_currentPath = m_homePath;
         m_history = {m_currentPath};
@@ -567,6 +659,7 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
     });
     connect(m_session, &SshSession::homeDirectoryResolutionFailed, this, [this](const QString &message) {
         m_initialDirectoryResolved = true;
+        m_directoryFavoritesButton->setEnabled(m_connected);
         m_statusLabel->setText(QStringLiteral("  无法定位主目录，已回退到 / · %1").arg(message));
         navigateTo(QStringLiteral("/"), false);
     });
@@ -663,6 +756,8 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
         }
         m_connected = connected;
         m_directoryTree->setEnabled(connected);
+        m_directoryFavoritesButton->setEnabled(connected && m_initialDirectoryResolved);
+        if (!connected) m_directoryFavoritesMenu->hide();
         updateActionState();
         if (connected) {
             // Let the interactive shell paint its first prompt before SFTP
@@ -676,6 +771,7 @@ FilePanel::FilePanel(SshSession *session, QWidget *parent)
         }
     });
     m_backButton->setEnabled(false);
+    m_directoryFavoritesButton->setEnabled(false);
     updateActionState();
 }
 
@@ -698,8 +794,7 @@ void FilePanel::changeEvent(QEvent *event)
 void FilePanel::resizeEvent(QResizeEvent *event)
 {
     QFrame::resizeEvent(event);
-    if (!m_autoSize) return;
-    m_autoSize->setVisible(width() >= 600);
+    if (!m_upButton) return;
     m_transferQueueButton->setVisible(width() >= 420);
     m_backButton->setVisible(width() >= 350);
     m_upButton->setVisible(width() >= 350);
@@ -733,6 +828,9 @@ void FilePanel::setServer(const ServerProfile &profile)
     hideFileLoading();
     m_directoryTree->clear();
     m_directoryTree->setEnabled(false);
+    m_directoryFavoritesButton->setEnabled(false);
+    m_directoryFavoritesMenu->hide();
+    refreshDirectoryFavorites();
     m_pathEdit->setPath(m_currentPath);
     m_backButton->setEnabled(false);
     m_statusLabel->setText(QStringLiteral("  等待 %1 的文件会话").arg(profile.name));
@@ -749,6 +847,8 @@ void FilePanel::updateServer(const ServerProfile &profile)
     m_profile = profile;
     m_connected = m_session->isConnected() && m_session->profile().id == profile.id;
     m_directoryTree->setEnabled(m_connected);
+    m_directoryFavoritesButton->setEnabled(m_connected && m_initialDirectoryResolved);
+    if (!m_connected) m_directoryFavoritesMenu->hide();
     updateActionState();
 }
 
@@ -993,6 +1093,56 @@ void FilePanel::hideFileLoading()
     if (m_fileLoadingOverlay) m_fileLoadingOverlay->hide();
 }
 
+QString FilePanel::directoryFavoritesScope() const
+{
+    if (m_profile.connectionMode == ConnectionMode::Local) return QStringLiteral("local");
+    if (m_profile.id.isEmpty()) return {};
+    return QStringLiteral("connections/") + QString::fromLatin1(QUrl::toPercentEncoding(m_profile.id));
+}
+
+void FilePanel::refreshDirectoryFavorites()
+{
+    m_directoryFavorites = AppSettings::favoriteDirectories(directoryFavoritesScope());
+    m_directoryFavoritesButton->setText(m_directoryFavorites.isEmpty() ? QStringLiteral("☆") : QStringLiteral("★"));
+    const QSet<QString> favorites(m_directoryFavorites.cbegin(), m_directoryFavorites.cend());
+    for (QTreeWidgetItemIterator it(m_directoryTree); *it; ++it) {
+        const auto path = (*it)->data(0, kPathRole).toString();
+        if (!path.isEmpty()) updateDirectoryStar(*it, favorites.contains(path));
+    }
+}
+
+void FilePanel::toggleDirectoryFavorite(QTreeWidgetItem *item)
+{
+    if (!m_connected || !item) return;
+    const auto path = item->data(0, kPathRole).toString();
+    if (path.isEmpty()) return;
+
+    auto favorites = m_directoryFavorites;
+    if (!favorites.removeAll(path)) favorites.prepend(path);
+    AppSettings::instance()->setFavoriteDirectories(directoryFavoritesScope(), favorites);
+}
+
+void FilePanel::showDirectoryFavorites()
+{
+    if (!m_connected || !m_initialDirectoryResolved) return;
+
+    m_directoryFavoritesMenu->clear();
+    for (const auto &path : m_directoryFavorites) {
+        auto label = m_directoryFavoritesMenu->fontMetrics().elidedText(path, Qt::ElideMiddle, 360);
+        label.replace(QLatin1Char('&'), QStringLiteral("&&"));
+        auto *action = m_directoryFavoritesMenu->addAction(label);
+        action->setToolTip(path);
+        connect(action, &QAction::triggered, this, [this, path] {
+            if (m_connected && m_initialDirectoryResolved) navigateTo(path);
+        });
+    }
+    if (m_directoryFavorites.isEmpty()) {
+        m_directoryFavoritesMenu->addAction(QStringLiteral("暂无收藏目录"))->setEnabled(false);
+    }
+    m_directoryFavoritesMenu->popup(m_directoryFavoritesButton->mapToGlobal(
+        QPoint(0, m_directoryFavoritesButton->height())));
+}
+
 void FilePanel::initializeDirectoryTree()
 {
     m_pendingDirectoryNodes.clear();
@@ -1007,6 +1157,7 @@ void FilePanel::initializeDirectoryTree()
     root->setData(0, kPathRole, rootPath);
     root->setData(0, kDirectoryRole, true);
     root->setData(0, kDirectoryLoadedRole, false);
+    updateDirectoryStar(root, m_directoryFavorites.contains(rootPath));
     auto *placeholder = new QTreeWidgetItem(root, {QStringLiteral("加载中…")});
     placeholder->setData(0, kPlaceholderRole, true);
     placeholder->setFlags(Qt::NoItemFlags);
@@ -1040,6 +1191,7 @@ void FilePanel::populateDirectoryNode(QTreeWidgetItem *item, const RemoteFileEnt
         child->setData(0, kDirectoryRole, true);
         child->setData(0, kDirectoryLoadedRole, false);
         child->setToolTip(0, entry.path);
+        updateDirectoryStar(child, m_directoryFavorites.contains(entry.path));
         auto *placeholder = new QTreeWidgetItem(child, {QStringLiteral("加载中…")});
         placeholder->setData(0, kPlaceholderRole, true);
         placeholder->setFlags(Qt::NoItemFlags);
@@ -1427,6 +1579,33 @@ void FilePanel::renameSelected()
 
 bool FilePanel::eventFilter(QObject *watched, QEvent *event)
 {
+    if (m_directoryTree && watched == m_directoryTree->viewport()) {
+        const auto type = event->type();
+        if (type == QEvent::MouseMove || type == QEvent::MouseButtonPress
+            || type == QEvent::MouseButtonDblClick || type == QEvent::MouseButtonRelease) {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            const auto index = m_directoryTree->indexAt(mouse->position().toPoint());
+            const bool overStar = m_connected && index.column() == kDirectoryStarColumn
+                && !index.siblingAtColumn(0).data(kPathRole).toString().isEmpty();
+            m_directoryTree->viewport()->setCursor(overStar ? Qt::PointingHandCursor : Qt::ArrowCursor);
+            if (mouse->button() == Qt::LeftButton) {
+                if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick) {
+                    m_pressedDirectoryStar = overStar && type == QEvent::MouseButtonPress
+                        ? QPersistentModelIndex(index) : QPersistentModelIndex{};
+                    return overStar;
+                }
+                if (type == QEvent::MouseButtonRelease) {
+                    const bool pressedStar = m_pressedDirectoryStar.isValid();
+                    const bool activate = overStar && m_pressedDirectoryStar == index;
+                    m_pressedDirectoryStar = QPersistentModelIndex{};
+                    if (activate) toggleDirectoryFavorite(m_directoryTree->itemAt(mouse->position().toPoint()));
+                    if (pressedStar || overStar) return true;
+                }
+            }
+        } else if (type == QEvent::Leave) {
+            m_directoryTree->viewport()->unsetCursor();
+        }
+    }
     if (m_tree && watched == m_tree->viewport()) {
         if (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress
             || event->type() == QEvent::MouseButtonRelease) {

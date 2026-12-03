@@ -17,6 +17,9 @@ bool SavedCredentialManager::save(SavedCredential &value, const QString &passwor
     if (candidate.name.isEmpty() || candidate.user.isEmpty() || (!expected && password.isEmpty())) {
         m_error = QStringLiteral("名称、用户名和新建账密的密码不能为空"); return false;
     }
+    if (candidate.port == 0) {
+        m_error = QStringLiteral("SSH 端口必须在 1 到 65535 之间"); return false;
+    }
     if (expected && candidate.id != expected->id) { m_error = QStringLiteral("账密记录不匹配"); return false; }
     if (!expected) candidate.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const bool newSecret = !password.isEmpty();

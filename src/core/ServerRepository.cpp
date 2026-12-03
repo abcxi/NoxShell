@@ -82,8 +82,23 @@ bool ServerRepository::migrate()
 {
     QSqlQuery query(m_database);
     if (!query.exec(QStringLiteral("CREATE TABLE IF NOT EXISTS saved_credentials ("
-            "id TEXT PRIMARY KEY,name TEXT NOT NULL,user_name TEXT NOT NULL,credential_ref TEXT NOT NULL UNIQUE)"))) {
+            "id TEXT PRIMARY KEY,name TEXT NOT NULL,user_name TEXT NOT NULL,credential_ref TEXT NOT NULL UNIQUE,"
+            "port INTEGER NOT NULL DEFAULT 22 CHECK(port BETWEEN 1 AND 65535))"))) {
         setError(QStringLiteral("创建密码管理"), query.lastError().text());
+        return false;
+    }
+    if (!query.exec(QStringLiteral("PRAGMA table_info(saved_credentials)"))) {
+        setError(QStringLiteral("检查凭据字段"), query.lastError().text());
+        return false;
+    }
+    bool hasCredentialPort = false;
+    while (query.next()) {
+        if (query.value(1).toString() == QStringLiteral("port")) hasCredentialPort = true;
+    }
+    query.finish();
+    if (!hasCredentialPort && !query.exec(QStringLiteral(
+            "ALTER TABLE saved_credentials ADD COLUMN port INTEGER NOT NULL DEFAULT 22 CHECK(port BETWEEN 1 AND 65535)"))) {
+        setError(QStringLiteral("添加凭据端口"), query.lastError().text());
         return false;
     }
     if (!query.exec(QStringLiteral(
@@ -330,6 +345,10 @@ QStringList ServerRepository::loadServerGroups()
 bool ServerRepository::saveServer(ServerProfile &profile)
 {
     if (profile.id.isEmpty()) profile.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (!m_database.transaction()) {
+        setError(QStringLiteral("保存服务器"), m_database.lastError().text());
+        return false;
+    }
     const auto now = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
@@ -358,9 +377,20 @@ bool ServerRepository::saveServer(ServerProfile &profile)
     query.addBindValue(now);
     if (!query.exec()) {
         setError(QStringLiteral("保存服务器"), query.lastError().text());
+        m_database.rollback();
         return false;
     }
-    if (!profile.group.trimmed().isEmpty() && !saveServerGroup(profile.group.trimmed())) return false;
+    query.finish();
+    const auto group = profile.group.trimmed();
+    if (!group.isEmpty() && !saveServerGroup(group)) {
+        m_database.rollback();
+        return false;
+    }
+    if (!m_database.commit()) {
+        setError(QStringLiteral("提交服务器更新"), m_database.lastError().text());
+        m_database.rollback();
+        return false;
+    }
     return true;
 }
 
@@ -395,12 +425,12 @@ QVector<SavedCredential> ServerRepository::loadSavedCredentials()
     m_lastError.clear();
     QVector<SavedCredential> result;
     QSqlQuery query(m_database);
-    if (!query.exec(QStringLiteral("SELECT id,name,user_name,credential_ref FROM saved_credentials ORDER BY name COLLATE NOCASE,id"))) {
+    if (!query.exec(QStringLiteral("SELECT id,name,user_name,credential_ref,port FROM saved_credentials ORDER BY name COLLATE NOCASE,id"))) {
         setError(QStringLiteral("读取密码管理"), query.lastError().text());
         return result;
     }
     while (query.next()) result.append({query.value(0).toString(), query.value(1).toString(),
-        query.value(2).toString(), query.value(3).toString()});
+        query.value(2).toString(), query.value(3).toString(), quint16(query.value(4).toUInt())});
     return result;
 }
 
@@ -410,15 +440,18 @@ bool ServerRepository::saveSavedCredential(const SavedCredential &value, const S
     if (!m_database.transaction()) { setError(QStringLiteral("保存账密"), m_database.lastError().text()); return false; }
     QSqlQuery query(m_database);
     if (expected) {
-        query.prepare(QStringLiteral("UPDATE saved_credentials SET name=?,user_name=?,credential_ref=? "
-            "WHERE id=? AND name=? AND user_name=? AND credential_ref=?"));
+        query.prepare(QStringLiteral("UPDATE saved_credentials SET name=?,user_name=?,credential_ref=?,port=? "
+            "WHERE id=? AND name=? AND user_name=? AND credential_ref=? AND port=?"));
         query.addBindValue(value.name); query.addBindValue(value.user); query.addBindValue(value.credentialRef);
+        query.addBindValue(value.port);
         query.addBindValue(expected->id); query.addBindValue(expected->name);
         query.addBindValue(expected->user); query.addBindValue(expected->credentialRef);
+        query.addBindValue(expected->port);
     } else {
-        query.prepare(QStringLiteral("INSERT INTO saved_credentials(id,name,user_name,credential_ref) VALUES(?,?,?,?)"));
+        query.prepare(QStringLiteral("INSERT INTO saved_credentials(id,name,user_name,credential_ref,port) VALUES(?,?,?,?,?)"));
         query.addBindValue(value.id); query.addBindValue(value.name);
         query.addBindValue(value.user); query.addBindValue(value.credentialRef);
+        query.addBindValue(value.port);
     }
     if (!query.exec() || query.numRowsAffected() != 1) {
         setError(QStringLiteral("保存账密（可能已被其他窗口修改）"), query.lastError().text());
@@ -449,10 +482,11 @@ bool ServerRepository::deleteSavedCredential(const SavedCredential &expected)
     QSqlQuery query(m_database);
     // Enforce non-use in SQL as well as in the UI. A stale window cannot remove
     // a credential that another window has just attached to a server.
-    query.prepare(QStringLiteral("DELETE FROM saved_credentials WHERE id=? AND credential_ref=? AND name=? AND user_name=? "
+    query.prepare(QStringLiteral("DELETE FROM saved_credentials WHERE id=? AND credential_ref=? AND name=? AND user_name=? AND port=? "
         "AND NOT EXISTS (SELECT 1 FROM servers WHERE credential_ref=?)"));
     query.addBindValue(expected.id); query.addBindValue(expected.credentialRef);
-    query.addBindValue(expected.name); query.addBindValue(expected.user); query.addBindValue(expected.credentialRef);
+    query.addBindValue(expected.name); query.addBindValue(expected.user); query.addBindValue(expected.port);
+    query.addBindValue(expected.credentialRef);
     if (!query.exec() || query.numRowsAffected() != 1) {
         setError(QStringLiteral("无法删除：账密仍被连接使用，或记录已发生变化"), query.lastError().text());
         return false;

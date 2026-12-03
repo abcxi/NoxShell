@@ -92,6 +92,22 @@ bool isAltWordArrow(const QKeyEvent *event)
     return modifiers == Qt::AltModifier
         && (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right);
 }
+
+bool isPasteShortcut(const QKeyEvent *event, bool fullScreen)
+{
+    auto modifiers = event->modifiers();
+    modifiers.setFlag(Qt::KeypadModifier, false);
+    if (event->key() == Qt::Key_Insert && modifiers == Qt::ShiftModifier) return true;
+    if (event->key() != Qt::Key_V) return false;
+    if (modifiers == (Qt::ControlModifier | Qt::ShiftModifier)) return true;
+#ifdef Q_OS_MACOS
+    // Qt maps Command to ControlModifier and physical Control to MetaModifier.
+    if (modifiers == Qt::ControlModifier || modifiers == (Qt::MetaModifier | Qt::ShiftModifier)) return true;
+    return !fullScreen && modifiers == Qt::MetaModifier;
+#else
+    return modifiers == Qt::MetaModifier || (!fullScreen && modifiers == Qt::ControlModifier);
+#endif
+}
 }
 
 TerminalView::TerminalView(QWidget *parent)
@@ -407,7 +423,7 @@ bool TerminalView::event(QEvent *event)
     if (event->type() == QEvent::EnabledChange && !isEnabled()) cancelPreedit();
     if (event->type() == QEvent::ShortcutOverride) {
         auto *keyEvent = static_cast<QKeyEvent *>(event);
-        if (isAltWordArrow(keyEvent)) {
+        if (isAltWordArrow(keyEvent) || isPasteShortcut(keyEvent, m_model.alternateScreen())) {
             keyEvent->accept();
             return true;
         }
@@ -469,12 +485,26 @@ bool TerminalView::eventFilter(QObject *watched, QEvent *event)
     return QWidget::eventFilter(watched, event);
 }
 
+TerminalColors TerminalView::paletteColors() const
+{
+    const bool dark = m_paletteName == "follow" ? isApplicationDarkTheme() : m_paletteName != "light";
+    auto colors = terminalColors(dark);
+    if (m_paletteName == "solarized") {
+        colors.background = QColor("#002B36");
+        colors.foreground = QColor("#839496");
+        colors.cursor = QColor("#93A1A1");
+    } else if (m_paletteName == "dracula") {
+        colors.background = QColor("#282A36");
+        colors.foreground = QColor("#F8F8F2");
+        colors.cursor = QColor("#BD93F9");
+    }
+    return colors;
+}
+
 void TerminalView::paintEvent(QPaintEvent *event)
 {
     QPainter painter(this);
-    auto colors = terminalColors(m_paletteName=="light"?false:m_paletteName=="follow"?isApplicationDarkTheme():true);
-    if(m_paletteName=="solarized"){colors.background=QColor("#002B36");colors.foreground=QColor("#839496");colors.cursor=QColor("#93A1A1");}
-    if(m_paletteName=="dracula"){colors.background=QColor("#282A36");colors.foreground=QColor("#F8F8F2");colors.cursor=QColor("#BD93F9");}
+    const auto colors = paletteColors();
     const auto &defaultForeground = colors.foreground;
     const auto &defaultBackground = colors.background;
     const bool reverseVideo = m_model.reverseVideo();
@@ -873,9 +903,7 @@ QImage TerminalView::commandBlockImage(const CommandBlock &block) const
     const int imageHeight = qBound(1, qCeil(lineCount * m_cellHeight) + imagePadding * 2, maximumPixels / imageWidth);
     QImage image(imageWidth, imageHeight, QImage::Format_ARGB32_Premultiplied);
     if (image.isNull()) return {};
-    auto colors = terminalColors(m_paletteName=="light"?false:m_paletteName=="follow"?isApplicationDarkTheme():true);
-    if(m_paletteName=="solarized"){colors.background=QColor("#002B36");colors.foreground=QColor("#839496");colors.cursor=QColor("#93A1A1");}
-    if(m_paletteName=="dracula"){colors.background=QColor("#282A36");colors.foreground=QColor("#F8F8F2");colors.cursor=QColor("#BD93F9");}
+    const auto colors = paletteColors();
     const auto &defaultForeground = colors.foreground;
     const auto &defaultBackground = colors.background;
     const bool reverseVideo = m_model.reverseVideo();
@@ -991,6 +1019,12 @@ QByteArray TerminalView::keySequence(QKeyEvent *event) const
     case Qt::Key_F10: return "\x1b[21~";
     case Qt::Key_F11: return "\x1b[23~";
     case Qt::Key_F12: return "\x1b[24~";
+#ifdef Q_OS_MACOS
+    // In full-screen editors physical Ctrl+V is a terminal control key.
+    case Qt::Key_V:
+        if (event->modifiers() == Qt::MetaModifier) return QByteArray(1, '\x16');
+        break;
+#endif
     default: break;
     }
     if (event->modifiers().testFlag(Qt::ControlModifier)
@@ -1035,8 +1069,7 @@ void TerminalView::keyPressEvent(QKeyEvent *event)
         event->accept();
         return;
     }
-    if (event->key() == Qt::Key_V
-        && (terminalShortcutModifier || (controlModifier && !m_model.alternateScreen()))) {
+    if (isPasteShortcut(event, m_model.alternateScreen())) {
         sendPaste(QApplication::clipboard()->text());
         event->accept();
         return;
@@ -1264,9 +1297,10 @@ void TerminalView::updateScrollBar(bool followBottom)
     if (followBottom) m_scrollBar->setValue(maximum);
 }
 
-QPoint TerminalView::documentPosition(const QPointF &position) const
+QPoint TerminalView::documentPosition(const QPointF &position, bool allowEndOfLine) const
 {
-    const int column = qBound(0, static_cast<int>((position.x() - kContentLeft) / m_cellWidth), m_model.columns() - 1);
+    const int lastColumn = allowEndOfLine ? m_model.columns() : m_model.columns() - 1;
+    const int column = qBound(0, static_cast<int>((position.x() - kContentLeft) / m_cellWidth), lastColumn);
     const int visibleRow = qBound(0, static_cast<int>((position.y() - kContentTop) / m_cellHeight), m_model.rows() - 1);
     return {column, qMin(m_model.documentLineCount() - 1, m_scrollBar->value() + visibleRow)};
 }
@@ -1295,16 +1329,23 @@ QString TerminalView::selectedText() const
     auto start = m_selectionAnchor;
     auto end = m_selectionCursor;
     if (start.y() > end.y() || (start.y() == end.y() && start.x() > end.x())) std::swap(start, end);
-    QStringList lines;
+    QString selection;
     for (int line = start.y(); line <= end.y(); ++line) {
-        QString text = m_model.documentLineText(line, false);
-        const int from = line == start.y() ? start.x() : 0;
-        const int to = line == end.y() ? end.x() : m_model.columns();
-        text = text.mid(from, qMax(0, to - from));
-        while (text.endsWith(QLatin1Char(' '))) text.chop(1);
-        lines.append(text);
+        const int wrapLength = m_model.documentLineWrapLength(line);
+        const int columns = wrapLength >= 0 ? wrapLength : m_model.columns();
+        const int to = line == end.y() ? qMin(end.x(), columns) : columns;
+        int from = line == start.y() ? start.x() : 0;
+        if (from < to && from > 0 && m_model.documentCell(line, from).wideContinuation) --from;
+        QString text;
+        for (int column = from; column < to; ++column) {
+            const auto &cell = m_model.documentCell(line, column);
+            if (!cell.wideContinuation) text += cell.text;
+        }
+        if (wrapLength < 0) while (text.endsWith(QLatin1Char(' '))) text.chop(1);
+        selection += text;
+        if (line < end.y() && wrapLength < 0) selection += QLatin1Char('\n');
     }
-    return lines.join(QLatin1Char('\n'));
+    return selection;
 }
 
 bool TerminalView::shouldReportMouse(Qt::KeyboardModifiers modifiers) const
@@ -1345,7 +1386,7 @@ void TerminalView::mousePressEvent(QMouseEvent *event)
         m_pressedMouseButton = button;
         emit inputGenerated(mouseReport(button, event->position()));
     } else if (event->button() == Qt::LeftButton) {
-        m_selectionAnchor = documentPosition(event->position());
+        m_selectionAnchor = documentPosition(event->position(), true);
         m_selectionCursor = m_selectionAnchor;
         m_selecting = true;
         update();
@@ -1364,7 +1405,7 @@ void TerminalView::mouseMoveEvent(QMouseEvent *event)
             emit inputGenerated(mouseReport(button, event->position()));
         }
     } else if (m_selecting) {
-        m_selectionCursor = documentPosition(event->position());
+        m_selectionCursor = documentPosition(event->position(), true);
         update();
     }
     event->accept();
@@ -1391,7 +1432,7 @@ void TerminalView::mouseReleaseEvent(QMouseEvent *event)
         m_pressedMouseButton = -1;
     }
     m_selecting = false;
-    if(m_copyOnSelect && hasSelection())copySelection();
+    if (event->button() == Qt::LeftButton && m_copyOnSelect && hasSelection()) copySelection();
     event->accept();
 }
 
@@ -1401,17 +1442,75 @@ void TerminalView::mouseDoubleClickEvent(QMouseEvent *event)
         mousePressEvent(event);
         return;
     }
-    const auto position = documentPosition(event->position());
-    const auto line = m_model.documentLineText(position.y(), false);
-    auto isWord = [](QChar character) { return character.isLetterOrNumber() || QStringLiteral("_-./").contains(character); };
-    int start = qMin(position.x(), line.size());
-    int end = start;
-    while (start > 0 && isWord(line.at(start - 1))) --start;
-    while (end < line.size() && isWord(line.at(end))) ++end;
-    m_selectionAnchor = {start, position.y()};
-    m_selectionCursor = {end, position.y()};
+    auto position = documentPosition(event->position());
+    if (position.x() > 0 && m_model.documentCell(position.y(), position.x()).wideContinuation)
+        position.rx()--;
+    if (!selectUrlAt(position)) {
+        const auto isWordCell = [this, row = position.y()](int column) {
+            const auto &cell = m_model.documentCell(row, column);
+            if (cell.wideContinuation) return true;
+            if (cell.text.isEmpty()) return false;
+            const auto character = cell.text.front();
+            return character.isLetterOrNumber() || QStringLiteral("_-./").contains(character);
+        };
+        int start = position.x();
+        int end = start;
+        while (start > 0 && isWordCell(start - 1)) --start;
+        while (end < m_model.columns() && isWordCell(end)) ++end;
+        m_selectionAnchor = {start, position.y()};
+        m_selectionCursor = {end, position.y()};
+    }
     update();
     event->accept();
+}
+
+bool TerminalView::selectUrlAt(const QPoint &position)
+{
+    int first = position.y(), last = position.y();
+    while (first > 0 && m_model.documentLineWrapLength(first - 1) >= 0) --first;
+    while (last + 1 < m_model.documentLineCount() && m_model.documentLineWrapLength(last) >= 0) ++last;
+
+    QString text;
+    QVector<qsizetype> rowOffsets;
+    qsizetype clickedOffset = -1;
+    for (int row = first; row <= last; ++row) {
+        rowOffsets.append(text.size());
+        const int wrapLength = m_model.documentLineWrapLength(row);
+        const int columns = wrapLength >= 0 ? wrapLength : m_model.columns();
+        for (int column = 0; column < columns; ++column) {
+            if (QPoint(column, row) == position) clickedOffset = text.size();
+            const auto &cell = m_model.documentCell(row, column);
+            if (!cell.wideContinuation) text += cell.text;
+        }
+    }
+    if (clickedOffset < 0) return false;
+
+    static const QRegularExpression urlPattern(
+        QStringLiteral(R"(https?://[^\s<>"'，。；！？、（）【】]+)"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    auto urls = urlPattern.globalMatch(text);
+    while (urls.hasNext()) {
+        const auto url = urls.next();
+        if (url.capturedStart() > clickedOffset) break;
+        auto address = url.capturedView();
+        auto unmatchedClosings = address.count(QLatin1Char(')')) - address.count(QLatin1Char('('));
+        while (!address.isEmpty()) {
+            const auto tail = address.back();
+            if (tail == QLatin1Char(')') && unmatchedClosings > 0) --unmatchedClosings;
+            else if (!QStringLiteral(".,;").contains(tail)) break;
+            address.chop(1);
+        }
+        const auto end = url.capturedStart() + address.size();
+        if (clickedOffset >= end) continue;
+        const auto cellAt = [&](qsizetype offset) {
+            const int row = int(std::upper_bound(rowOffsets.cbegin(), rowOffsets.cend(), offset) - rowOffsets.cbegin()) - 1;
+            return QPoint(columnForTextOffset(first + row, int(offset - rowOffsets.at(row))), first + row);
+        };
+        m_selectionAnchor = cellAt(url.capturedStart());
+        m_selectionCursor = cellAt(end);
+        return true;
+    }
+    return false;
 }
 
 void TerminalView::wheelEvent(QWheelEvent *event)
@@ -1436,9 +1535,15 @@ void TerminalView::sendPaste(const QString &text)
     cancelPreedit();
     m_pendingClickPosition = {-1, -1};
     clearSelection();
-    trackTextForCommand(text);
-    auto payload = text.toUtf8();
-    if (m_bracketedPaste && m_model.bracketedPaste()) payload = QByteArray("\x1b[200~") + payload + QByteArray("\x1b[201~");
+    auto normalized = text;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    trackTextForCommand(normalized);
+    auto payload = normalized.toUtf8();
+    if (m_bracketedPaste && m_model.bracketedPaste()) {
+        payload = QByteArray("\x1b[200~") + payload + QByteArray("\x1b[201~");
+    } else {
+        payload.replace('\n', '\r');
+    }
     emit inputGenerated(payload);
 }
 
@@ -1463,7 +1568,7 @@ void TerminalView::selectAllText()
     if (m_model.documentLineCount() <= 0) return;
     const int lastLine = m_model.documentLineCount() - 1;
     m_selectionAnchor = {0, 0};
-    m_selectionCursor = {static_cast<int>(m_model.documentLineText(lastLine, false).size()), lastLine};
+    m_selectionCursor = {m_model.columns(), lastLine};
     update();
 }
 

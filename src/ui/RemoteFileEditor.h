@@ -7,7 +7,6 @@ class QCloseEvent;
 class QEvent;
 class QLabel;
 class QLineEdit;
-class QPushButton;
 class QShortcut;
 class QStackedWidget;
 class QTabBar;
@@ -28,6 +27,7 @@ public:
 
     void openFile(const QString &remotePath);
     [[nodiscard]] QString remotePath() const;
+    [[nodiscard]] bool hasUnsavedChanges() const;
     void setExpanded(bool expanded);
 
 signals:
@@ -38,7 +38,6 @@ protected:
     void closeEvent(QCloseEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
     void changeEvent(QEvent *event) override;
-    void resizeEvent(QResizeEvent *event) override;
 
 private:
     struct Document;
@@ -52,7 +51,6 @@ private:
     void setBusy(Document *document, bool busy, const QString &message);
     void setDirty(Document *document, bool dirty);
     void updateTab(Document *document);
-    void updateChrome();
     void updatePosition(Document *document);
     void installCloseButton(int index);
     bool requestCloseDocument(int index);
@@ -66,17 +64,9 @@ private:
     void replaceAll();
 
     SshSession *m_session{};
-    QString m_serverName;
     QTabBar *m_tabs{};
     QToolButton *m_expandButton{};
     QStackedWidget *m_stack{};
-    QLabel *m_pathDisplay{};
-    QLabel *m_documentState{};
-    QPushButton *m_saveButton{};
-    QToolButton *m_undoButton{};
-    QToolButton *m_redoButton{};
-    QToolButton *m_wrapButton{};
-    QToolButton *m_findButton{};
     QWidget *m_findPanel{};
     QWidget *m_replaceRow{};
     QLineEdit *m_findEdit{};

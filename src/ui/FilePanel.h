@@ -63,6 +63,10 @@ private:
     void showEntries(const QString &path, const RemoteFileEntries &entries);
     void showError(const QString &path, const QString &message);
     void initializeDirectoryTree();
+    void refreshDirectoryFavorites();
+    void toggleDirectoryFavorite(QTreeWidgetItem *item);
+    void showDirectoryFavorites();
+    [[nodiscard]] QString directoryFavoritesScope() const;
     void requestDirectoryNode(QTreeWidgetItem *item);
     void populateDirectoryNode(QTreeWidgetItem *item, const RemoteFileEntries &entries);
     void revealDirectoryPath(const QString &path);
@@ -121,6 +125,10 @@ private:
     QToolButton *m_upButton{};
     QToolButton *m_refreshButton{};
     QToolButton *m_transferQueueButton{};
+    QToolButton *m_directoryFavoritesButton{};
+    QMenu *m_directoryFavoritesMenu{};
+    QStringList m_directoryFavorites;
+    QPersistentModelIndex m_pressedDirectoryStar;
     QCheckBox *m_autoSize{};
     QToolButton *m_expandButton{};
     int m_sortIndex{0};
