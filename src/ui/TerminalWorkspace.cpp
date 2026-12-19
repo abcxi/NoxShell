@@ -1359,6 +1359,15 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
             refreshRecentLogins();
         }
         if (!profile.id.isEmpty()) emit sessionConnectionChanged(profile.id, connected, message);
+        if (!connected && message.startsWith(QStringLiteral("主机指纹失败："))) {
+            const auto marker = QStringLiteral("实际 ");
+            const auto markerIndex = message.indexOf(marker);
+            if (markerIndex >= 0) {
+                const auto actualFingerprint = message.mid(markerIndex + marker.size()).trimmed();
+                if (actualFingerprint.startsWith(QStringLiteral("SHA256:")))
+                    emit serverFingerprintMismatch(profile, actualFingerprint);
+            }
+        }
         if(page->property("terminalGroupPage").value<QWidget *>()==m_stack->currentWidget())publishMonitorSession();
     });
     connect(session, &SshSession::hostKeyVerificationRequired, this,

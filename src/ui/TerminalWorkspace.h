@@ -75,6 +75,7 @@ signals:
     void latencyChanged(QWidget *tabPage, const QString &text);
     void sessionClosed(SshSession *session);
     void sessionConnectionChanged(const QString &serverId, bool connected, const QString &message);
+    void serverFingerprintMismatch(const ServerProfile &profile, const QString &actualFingerprint);
     void commandSubmitted(const QString &serverId, const QString &command);
     void homePageVisibilityChanged(bool visible);
     void connectionPageVisibilityChanged(bool visible);
