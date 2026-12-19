@@ -5829,6 +5829,9 @@ private slots:
             QVERIFY2(repository.saveServer(profile), qPrintable(repository.lastError()));
             serverId = profile.id;
             QVERIFY(repository.saveKnownHost(profile.host, 22, QStringLiteral("ED25519"), QStringLiteral("SHA256:test-fingerprint")));
+            QVERIFY2(repository.saveKnownHost(profile.host, 22, {}, QStringLiteral("SHA256:rotated-fingerprint")),
+                qPrintable(repository.lastError()));
+            QCOMPARE(repository.knownHostFingerprint(profile.host, 22), QStringLiteral("SHA256:rotated-fingerprint"));
             QVERIFY(repository.saveTerminalState({profile.id, profile.id}, 1));
             const auto olderLogin = QDateTime::currentDateTime().addSecs(-120);
             newerLogin = QDateTime::currentDateTime().addSecs(-30);
@@ -5880,7 +5883,7 @@ private slots:
             QVERIFY(repository.deleteServerGroup(QStringLiteral("生产环境")));
             QCOMPARE(repository.loadServers().first().group, QString{});
             QVERIFY(servers.first().password.isEmpty());
-            QCOMPARE(repository.knownHostFingerprint(QStringLiteral("192.0.2.10"), 22), QStringLiteral("SHA256:test-fingerprint"));
+            QCOMPARE(repository.knownHostFingerprint(QStringLiteral("192.0.2.10"), 22), QStringLiteral("SHA256:rotated-fingerprint"));
             const auto terminalState = repository.loadTerminalState();
             QCOMPARE(terminalState.serverIds, QStringList({serverId, serverId}));
             QCOMPARE(terminalState.currentIndex, 1);

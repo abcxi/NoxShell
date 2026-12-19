@@ -625,13 +625,17 @@ bool ServerRepository::deleteServers(const QStringList &ids)
 bool ServerRepository::saveKnownHost(const QString &host, quint16 port, const QString &algorithm, const QString &fingerprint)
 {
     const auto now = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    // Older callers may only know the SHA-256 fingerprint. SQLite binds a
+    // null QString as SQL NULL, which violates the NOT NULL algorithm column.
+    // Keep the host record writable while retaining an explicit marker.
+    const auto storedAlgorithm = algorithm.trimmed().isEmpty() ? QStringLiteral("unknown") : algorithm.trimmed();
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
         "INSERT INTO known_hosts(host,port,algorithm,fingerprint,first_seen_at,last_seen_at) VALUES(?,?,?,?,?,?) "
         "ON CONFLICT(host,port) DO UPDATE SET algorithm=excluded.algorithm,fingerprint=excluded.fingerprint,last_seen_at=excluded.last_seen_at"));
     query.addBindValue(host);
     query.addBindValue(port);
-    query.addBindValue(algorithm);
+    query.addBindValue(storedAlgorithm);
     query.addBindValue(fingerprint);
     query.addBindValue(now);
     query.addBindValue(now);
