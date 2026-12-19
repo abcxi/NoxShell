@@ -80,7 +80,6 @@ signals:
     void connectionPageVisibilityChanged(bool visible);
     void savedCredentialsChanged();
     void serverEditRequested(const ServerProfile &profile);
-    void serverFingerprintMismatch(const ServerProfile &profile, const QString &actualFingerprint);
     void tabsChanged();
     void sessionCommandSubmitted(SshSession *session, const QString &command);
     void splitLayoutChanged(int paneCount);

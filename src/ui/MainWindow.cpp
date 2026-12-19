@@ -273,8 +273,6 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
     connect(m_sidebar, &HostSidebar::serverDeleteRequested, this, &MainWindow::selectAndDeleteServer);
     connect(m_sidebar, &HostSidebar::serversDeleteRequested, this, &MainWindow::deleteServers);
     connect(m_terminalWorkspace, &TerminalWorkspace::serverEditRequested, this, &MainWindow::selectAndEditServer);
-    connect(m_terminalWorkspace, &TerminalWorkspace::serverFingerprintMismatch, this,
-        &MainWindow::handleServerFingerprintMismatch);
     connect(m_sidebar, &HostSidebar::addServerRequested, this, &MainWindow::addServer);
     connect(m_sidebar, &HostSidebar::addServerInGroupRequested, this, &MainWindow::addServerInGroup);
     connect(m_sidebar, &HostSidebar::addRdpServerRequested, this, &MainWindow::addRdpServer);
@@ -749,6 +747,18 @@ QWidget *MainWindow::createTerminalWorkspace()
     connect(m_terminalWorkspace, &TerminalWorkspace::sessionConnectionChanged,
         this, [this](const QString &serverId, bool connected, const QString &message) {
             updateConnectionPresentation(serverId, connected, message);
+            if (connected || !message.startsWith(QStringLiteral("主机指纹失败："))) return;
+            const auto marker = QStringLiteral("实际 ");
+            const auto markerIndex = message.indexOf(marker);
+            if (markerIndex < 0) return;
+            const auto actualFingerprint = message.mid(markerIndex + marker.size()).trimmed();
+            if (!actualFingerprint.startsWith(QStringLiteral("SHA256:"))) return;
+            for (const auto &profile : m_sidebar->servers()) {
+                if (profile.id == serverId) {
+                    handleServerFingerprintMismatch(profile, actualFingerprint);
+                    break;
+                }
+            }
         });
     return container;
 }

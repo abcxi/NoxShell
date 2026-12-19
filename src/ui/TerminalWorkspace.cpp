@@ -1361,16 +1361,6 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
         if (!profile.id.isEmpty()) emit sessionConnectionChanged(profile.id, connected, message);
         if(page->property("terminalGroupPage").value<QWidget *>()==m_stack->currentWidget())publishMonitorSession();
     });
-    connect(session, &SshSession::connectionChanged, this, [this, page](bool connected, const QString &message) {
-        if (connected || !message.startsWith(QStringLiteral("主机指纹失败："))) return;
-        const auto marker = QStringLiteral("实际 ");
-        const auto markerIndex = message.indexOf(marker);
-        if (markerIndex < 0) return;
-        const auto actualFingerprint = message.mid(markerIndex + marker.size()).trimmed();
-        if (!actualFingerprint.startsWith(QStringLiteral("SHA256:"))) return;
-        const auto profile = page->property("serverProfile").value<ServerProfile>();
-        if (!profile.id.isEmpty()) emit serverFingerprintMismatch(profile, actualFingerprint);
-    });
     connect(session, &SshSession::hostKeyVerificationRequired, this,
         [this, session](const QString &target, const QString &fingerprint, const QString &algorithm) {
             const auto answer = QMessageBox::warning(this, QStringLiteral("确认未知主机指纹"),
