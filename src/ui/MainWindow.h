@@ -76,6 +76,7 @@ private:
     void connectToServer(const ServerProfile &profile);
     void selectAndEditServer(const ServerProfile &profile);
     void selectAndDeleteServer(const ServerProfile &profile);
+    void handleServerFingerprintMismatch(const ServerProfile &profile, const QString &actualFingerprint);
     void deleteServers(const QVector<ServerProfile> &profiles);
     void duplicateServer(const ServerProfile &profile);
     void requestMetrics();

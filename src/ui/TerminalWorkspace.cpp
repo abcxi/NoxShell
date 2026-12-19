@@ -777,6 +777,25 @@ void TerminalWorkspace::updateServer(const ServerProfile &profile)
     }
 }
 
+bool TerminalWorkspace::reconnectServer(const ServerProfile &profile)
+{
+    if (profile.id.isEmpty()) return false;
+    for (int index = 0; index < m_stack->count(); ++index) {
+        auto *groupPage = m_stack->widget(index);
+        for (auto *pane : panes(groupPage)) {
+            if (pane->property("serverProfile").value<ServerProfile>().id != profile.id) continue;
+            pane->setProperty("serverProfile", QVariant::fromValue(profile));
+            pane->setProperty("nextConnectionProfile", {});
+            pane->setProperty("serverConfigurationCurrent", true);
+            groupPage->setProperty("serverProfile", QVariant::fromValue(profile));
+            if (auto *panel = pane->findChild<TerminalPanel *>()) panel->connectToServer(profile);
+            updateTabPresentation(groupPage);
+            return true;
+        }
+    }
+    return false;
+}
+
 void TerminalWorkspace::closeServer(const QString &serverId)
 {
     QList<QPointer<QWidget>> matching;
@@ -1341,6 +1360,16 @@ QWidget *TerminalWorkspace::createPane(QWidget *groupPage, const ServerProfile &
         }
         if (!profile.id.isEmpty()) emit sessionConnectionChanged(profile.id, connected, message);
         if(page->property("terminalGroupPage").value<QWidget *>()==m_stack->currentWidget())publishMonitorSession();
+    });
+    connect(session, &SshSession::connectionChanged, this, [this, page](bool connected, const QString &message) {
+        if (connected || !message.startsWith(QStringLiteral("主机指纹失败："))) return;
+        const auto marker = QStringLiteral("实际 ");
+        const auto markerIndex = message.indexOf(marker);
+        if (markerIndex < 0) return;
+        const auto actualFingerprint = message.mid(markerIndex + marker.size()).trimmed();
+        if (!actualFingerprint.startsWith(QStringLiteral("SHA256:"))) return;
+        const auto profile = page->property("serverProfile").value<ServerProfile>();
+        if (!profile.id.isEmpty()) emit serverFingerprintMismatch(profile, actualFingerprint);
     });
     connect(session, &SshSession::hostKeyVerificationRequired, this,
         [this, session](const QString &target, const QString &fingerprint, const QString &algorithm) {

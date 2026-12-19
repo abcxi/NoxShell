@@ -273,6 +273,8 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
     connect(m_sidebar, &HostSidebar::serverDeleteRequested, this, &MainWindow::selectAndDeleteServer);
     connect(m_sidebar, &HostSidebar::serversDeleteRequested, this, &MainWindow::deleteServers);
     connect(m_terminalWorkspace, &TerminalWorkspace::serverEditRequested, this, &MainWindow::selectAndEditServer);
+    connect(m_terminalWorkspace, &TerminalWorkspace::serverFingerprintMismatch, this,
+        &MainWindow::handleServerFingerprintMismatch);
     connect(m_sidebar, &HostSidebar::addServerRequested, this, &MainWindow::addServer);
     connect(m_sidebar, &HostSidebar::addServerInGroupRequested, this, &MainWindow::addServerInGroup);
     connect(m_sidebar, &HostSidebar::addRdpServerRequested, this, &MainWindow::addRdpServer);
@@ -799,8 +801,11 @@ QWidget *MainWindow::createStatusBar()
 
 void MainWindow::selectServer(const ServerProfile &profile)
 {
-    if (auto *safe = findChild<QLabel *>(QStringLiteral("connectionSafetyLabel")))
-        safe->setText(profile.connectionMode == ConnectionMode::Local ? QStringLiteral("● 本地连接 · %1").arg(profile.os) : QStringLiteral("● 已验证主机指纹"));
+    if (auto *safe = findChild<QLabel *>(QStringLiteral("connectionSafetyLabel"))) {
+        safe->setText(profile.connectionMode == ConnectionMode::Local
+            ? QStringLiteral("● 本地连接 · %1").arg(profile.os)
+            : QStringLiteral("● 主机指纹待校验"));
+    }
     if (profile.id.isEmpty()) return;
     m_currentServer = profile;
     m_serverDeletionInFlight = false;
@@ -1123,6 +1128,34 @@ void MainWindow::selectAndDeleteServer(const ServerProfile &profile)
     deleteServer(profile);
 }
 
+void MainWindow::handleServerFingerprintMismatch(const ServerProfile &sourceProfile,
+    const QString &actualFingerprint)
+{
+    if (sourceProfile.id.isEmpty() || actualFingerprint.isEmpty()) return;
+    const auto oldFingerprint = m_repository->knownHostFingerprint(sourceProfile.host, sourceProfile.port);
+    QMessageBox confirm(QMessageBox::Warning, QStringLiteral("SSH 主机指纹已变化"),
+        QStringLiteral("服务器 %1:%2 返回了新的主机指纹。\n\n旧指纹：\n%3\n\n当前指纹：\n%4\n\n"
+                       "服务器重装、SSH 密钥更换或端口指向变化都会造成此情况。请先通过可信渠道核对当前指纹。\n"
+                       "确认后将保存新指纹并重新连接。")
+            .arg(sourceProfile.host).arg(sourceProfile.port)
+            .arg(oldFingerprint.isEmpty() ? QStringLiteral("未保存") : oldFingerprint, actualFingerprint),
+        QMessageBox::Yes | QMessageBox::No, this);
+    confirm.setObjectName(QStringLiteral("hostFingerprintMismatchConfirmation"));
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.button(QMessageBox::Yes)->setText(QStringLiteral("更新指纹并重连"));
+    confirm.button(QMessageBox::No)->setText(QStringLiteral("保持阻断"));
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes) return;
+    if (!m_repository->saveKnownHost(sourceProfile.host, sourceProfile.port, {}, actualFingerprint)) {
+        QMessageBox::critical(this, QStringLiteral("更新指纹失败"), m_repository->lastError());
+        return;
+    }
+    auto updated = sourceProfile;
+    updated.expectedFingerprint = actualFingerprint;
+    m_sidebar->updateServer(updated);
+    if (!m_terminalWorkspace->reconnectServer(updated)) connectToServer(updated);
+}
+
 void MainWindow::duplicateServer(const ServerProfile &profile)
 {
     if (profile.id.isEmpty()) return;
@@ -1379,6 +1412,11 @@ void MainWindow::updateConnectionPresentation(const QString &serverId, bool conn
     const bool focused = m_session && m_session->profile().id == serverId;
     const bool currentConnected = focused ? m_session->isConnected() : anyConnected;
     const bool currentConnecting = focused ? m_session->isConnecting() : isConnectingMessage(message);
+    if (auto *safe = findChild<QLabel *>(QStringLiteral("connectionSafetyLabel"))) {
+        if (currentConnected) safe->setText(QStringLiteral("● 已验证主机指纹"));
+        else if (message.contains(QStringLiteral("主机指纹"))) safe->setText(QStringLiteral("● 主机指纹待确认"));
+        else safe->setText(QStringLiteral("● 主机指纹待校验"));
+    }
     if (currentConnected) {
         m_currentServer.state = ServerState::Online;
         setConnectionBadge(QStringLiteral("● 在线"), QStringLiteral("#008858"), QStringLiteral("#E8F8F2"));

@@ -53,6 +53,7 @@ public:
     void openOrActivate(const ServerProfile &profile, bool connectNow = true);
     void duplicateSession(const ServerProfile &profile);
     void updateServer(const ServerProfile &profile);
+    bool reconnectServer(const ServerProfile &profile);
     void closeServer(const QString &serverId);
     void setFileWorkspaceVisible(bool visible);
     void setMonitorVisible(bool visible);
@@ -79,6 +80,7 @@ signals:
     void connectionPageVisibilityChanged(bool visible);
     void savedCredentialsChanged();
     void serverEditRequested(const ServerProfile &profile);
+    void serverFingerprintMismatch(const ServerProfile &profile, const QString &actualFingerprint);
     void tabsChanged();
     void sessionCommandSubmitted(SshSession *session, const QString &command);
     void splitLayoutChanged(int paneCount);
