@@ -59,6 +59,7 @@ public:
     bool renameServerGroup(const QString &oldName, const QString &newName);
     bool deleteServerGroup(const QString &name);
     bool deleteServer(const QString &id);
+    bool deleteServers(const QStringList &ids);
     bool saveKnownHost(const QString &host, quint16 port, const QString &algorithm, const QString &fingerprint);
     [[nodiscard]] QString knownHostFingerprint(const QString &host, quint16 port);
     [[nodiscard]] TerminalRestoreState loadTerminalState();

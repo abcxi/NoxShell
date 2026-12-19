@@ -351,8 +351,10 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     m_tabMenu->setObjectName(QStringLiteral("terminalTabMenu"));
     m_connectAction = m_tabMenu->addAction(QStringLiteral("连接"));
     m_disconnectAction = m_tabMenu->addAction(QStringLiteral("断开连接"));
+    m_editServerAction = m_tabMenu->addAction(QStringLiteral("编辑服务器信息"));
     m_connectAction->setObjectName(QStringLiteral("terminalConnectAction"));
     m_disconnectAction->setObjectName(QStringLiteral("terminalDisconnectAction"));
+    m_editServerAction->setObjectName(QStringLiteral("terminalEditServerAction"));
     m_tabMenu->addSeparator();
     auto *clearAction = m_tabMenu->addAction(QStringLiteral("清屏"));
     clearAction->setObjectName(QStringLiteral("terminalClearAction"));
@@ -461,6 +463,14 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
         if (auto *session = (activePane(m_stack->widget(m_tabContextIndex)) ? activePane(m_stack->widget(m_tabContextIndex))->findChild<SshSession *>() : nullptr)) {
             session->disconnectFromHost();
         }
+    });
+    connect(m_editServerAction, &QAction::triggered, this, [this] {
+        if (m_tabContextIndex < 0 || m_tabContextIndex >= m_stack->count()) return;
+        auto *page = m_stack->widget(m_tabContextIndex);
+        if (!page) return;
+        const auto next = page->property("nextConnectionProfile");
+        const auto profile = (next.isValid() ? next : page->property("serverProfile")).value<ServerProfile>();
+        if (!profile.id.isEmpty()) emit serverEditRequested(profile);
     });
     connect(clearAction, &QAction::triggered, this, [this] {
         if (m_tabContextIndex < 0 || m_tabContextIndex >= m_stack->count()) return;
@@ -621,6 +631,10 @@ bool TerminalWorkspace::prepareTabContextMenu(int index)
         activePane(m_stack->widget(index))->property("terminalConnectionPhase").toInt());
     m_connectAction->setEnabled(phase == TabConnectionPhase::Disconnected);
     m_disconnectAction->setEnabled(phase != TabConnectionPhase::Disconnected);
+    const auto next = m_stack->widget(index)->property("nextConnectionProfile");
+    const auto profile = (next.isValid() ? next : m_stack->widget(index)->property("serverProfile")).value<ServerProfile>();
+    m_editServerAction->setEnabled(!profile.id.isEmpty()
+        && profile.connectionMode != ConnectionMode::Local);
     m_closeOthersAction->setEnabled(m_tabs->count() > 1);
     int count = 0;
     for (const auto &page : m_selectedPages) if (page && m_stack->indexOf(page) >= 0) count += panes(page).size();

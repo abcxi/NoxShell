@@ -271,6 +271,8 @@ MainWindow::MainWindow(QString databasePath, QWidget *parent, CredentialStore *c
     connect(m_sidebar, &HostSidebar::serverEditRequested, this, &MainWindow::selectAndEditServer);
     connect(m_sidebar, &HostSidebar::serverDuplicateRequested, this, &MainWindow::duplicateServer);
     connect(m_sidebar, &HostSidebar::serverDeleteRequested, this, &MainWindow::selectAndDeleteServer);
+    connect(m_sidebar, &HostSidebar::serversDeleteRequested, this, &MainWindow::deleteServers);
+    connect(m_terminalWorkspace, &TerminalWorkspace::serverEditRequested, this, &MainWindow::selectAndEditServer);
     connect(m_sidebar, &HostSidebar::addServerRequested, this, &MainWindow::addServer);
     connect(m_sidebar, &HostSidebar::addServerInGroupRequested, this, &MainWindow::addServerInGroup);
     connect(m_sidebar, &HostSidebar::addRdpServerRequested, this, &MainWindow::addRdpServer);
@@ -958,14 +960,15 @@ void MainWindow::openConnectionLink(const QUrl &url)
         invalid(QStringLiteral("读取本机凭据列表失败。"));
         return;
     }
+    // A link identifies a credential by its name. Keep the first stable
+    // repository result when legacy data contains duplicate names, so one
+    // link always resolves to one credential instead of being rejected.
     const SavedCredential *credential = nullptr;
     for (const auto &entry : entries) {
-        if (entry.name != credentialName) continue;
-        if (credential) {
-            invalid(QStringLiteral("有多条同名凭据。请先在凭据页使用不同名称。"));
-            return;
+        if (entry.name == credentialName && !entry.credentialRef.isEmpty()) {
+            credential = &entry;
+            break;
         }
-        credential = &entry;
     }
     if (!credential || credential->credentialRef.isEmpty()) {
         invalid(QStringLiteral("找不到链接指定的凭据，请核对凭据页中的名称。"));
@@ -1289,24 +1292,46 @@ void MainWindow::editServer(const ServerProfile &sourceProfile)
 
 void MainWindow::deleteServer(const ServerProfile &removedProfile)
 {
-    if (removedProfile.id.isEmpty() || m_serverDeletionInFlight) return;
+    deleteServers({removedProfile});
+}
+
+void MainWindow::deleteServers(const QVector<ServerProfile> &profiles)
+{
+    QVector<ServerProfile> targets;
+    for (const auto &profile : profiles) {
+        if (!profile.id.isEmpty() && std::none_of(targets.cbegin(), targets.cend(), [&profile](const ServerProfile &saved) {
+                return saved.id == profile.id;
+            })) targets.append(profile);
+    }
+    if (targets.isEmpty() || m_serverDeletionInFlight) return;
+    const QString title = targets.size() == 1 ? QStringLiteral("删除远程连接") : QStringLiteral("批量删除远程连接");
+    const QString message = targets.size() == 1
+        ? QStringLiteral("确定删除“%1”（%2:%3）吗？连接配置和关联凭据会被移除，此操作不可撤销。")
+            .arg(targets.first().name, targets.first().host).arg(targets.first().port)
+        : QStringLiteral("确定删除选中的 %1 台远程连接吗？连接配置和关联凭据会被移除，此操作不可撤销。")
+            .arg(targets.size());
     const auto answer = QMessageBox::warning(
-        this, QStringLiteral("删除远程连接"),
-        QStringLiteral("确定删除“%1”（%2:%3）吗？连接配置和关联凭据会被移除，此操作不可撤销。")
-            .arg(removedProfile.name, removedProfile.host).arg(removedProfile.port),
+        this, title, message,
         QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
     if (answer != QMessageBox::Yes) return;
     m_serverDeletionInFlight = true;
-    if (m_terminalWorkspace) m_terminalWorkspace->closeServer(removedProfile.id);
-    if (!m_repository->deleteServer(removedProfile.id)) {
+    QStringList ids;
+    for (const auto &profile : targets) ids.append(profile.id);
+    if (!m_repository->deleteServers(ids)) {
         m_serverDeletionInFlight = false;
         QMessageBox::critical(this, QStringLiteral("删除失败"), m_repository->lastError());
         return;
     }
-    if (!removedProfile.credentialRef.isEmpty() && !removedProfile.credentialRef.startsWith(QLatin1String("managed/")))
-        m_credentialStore->remove(removedProfile.credentialRef);
-    m_sidebar->removeServer(removedProfile.id);
-    if (m_currentServer.id == removedProfile.id) {
+    for (const auto &profile : targets) {
+        if (m_terminalWorkspace) m_terminalWorkspace->closeServer(profile.id);
+        if (!profile.credentialRef.isEmpty() && !profile.credentialRef.startsWith(QLatin1String("managed/")))
+            m_credentialStore->remove(profile.credentialRef);
+    }
+    m_sidebar->refreshServers(m_repository->loadServers());
+    const bool currentRemoved = std::any_of(targets.cbegin(), targets.cend(), [this](const ServerProfile &profile) {
+        return m_currentServer.id == profile.id;
+    });
+    if (currentRemoved) {
         m_currentServer = {};
         m_serverMeta->setText(QStringLiteral("未选择主机"));
         setConnectionBadge(m_sidebar->servers().isEmpty() ? QStringLiteral("○ 无主机") : QStringLiteral("○ 待连接"),

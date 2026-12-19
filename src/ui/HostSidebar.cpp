@@ -249,7 +249,7 @@ HostSidebar::HostSidebar(QVector<ServerProfile> servers, QStringList groups, QWi
     m_list->setRootIsDecorated(true);
     m_list->setIndentation(14);
     m_list->setAnimated(true);
-    m_list->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_list->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_list->setContextMenuPolicy(Qt::CustomContextMenu);
     m_list->setDragEnabled(true);
     m_list->setAcceptDrops(true);
@@ -356,7 +356,11 @@ HostSidebar::HostSidebar(QVector<ServerProfile> servers, QStringList groups, QWi
                 : QStringLiteral("%1@%2:%3").arg(profile.user, profile.host).arg(profile.port));
     });
     connect(m_deleteAction, &QAction::triggered, this,
-        [this, contextProfile] { emit serverDeleteRequested(contextProfile()); });
+        [this, contextProfile] {
+            const auto profiles = selectedServerProfiles();
+            if (profiles.size() > 1) emit serversDeleteRequested(profiles);
+            else emit serverDeleteRequested(contextProfile());
+        });
     connect(m_newSshConnectionAction, &QAction::triggered, this, [this] {
         emit addServerInGroupRequested(m_contextMenu->property("groupName").toString());
     });
@@ -411,6 +415,16 @@ QString HostSidebar::groupForItem(const QTreeWidgetItem *item) const
     if (!item) return {};
     const auto *group = item->data(0, kItemKindRole).toInt() == kGroupItem ? item : item->parent();
     return group ? group->data(0, kGroupNameRole).toString() : QString{};
+}
+
+QVector<ServerProfile> HostSidebar::selectedServerProfiles() const
+{
+    QVector<ServerProfile> profiles;
+    for (auto *item : m_list->selectedItems()) {
+        const auto profile = profileForItem(item);
+        if (!profile.id.isEmpty()) profiles.append(profile);
+    }
+    return profiles;
 }
 
 void HostSidebar::selectFirstServer()
@@ -684,7 +698,13 @@ void HostSidebar::showContextMenu(const QPoint &position)
     const bool isHost = !profile.id.isEmpty();
     const bool isGroup = item && item->data(0, kItemKindRole).toInt() == kGroupItem;
     const auto group = isGroup ? groupForItem(item) : QString{};
-    if (item) m_list->setCurrentItem(item);
+    // Preserve an existing multi-selection when opening the menu on one of
+    // its rows. A right-click elsewhere starts a new selection.
+    if (item && (!isHost || !m_list->selectedItems().contains(item))) {
+        m_list->clearSelection();
+        m_list->setCurrentItem(item, 0, QItemSelectionModel::Select);
+    }
+    const auto selectedProfiles = selectedServerProfiles();
     m_contextMenu->setProperty("serverProfile", QVariant::fromValue(profile));
     m_contextMenu->setProperty("groupName", group);
     m_connectAction->setText(profile.connectionMode == ConnectionMode::Rdp
@@ -692,7 +712,11 @@ void HostSidebar::showContextMenu(const QPoint &position)
     m_copyAddressAction->setText(profile.connectionMode == ConnectionMode::Rdp
             ? QStringLiteral("复制远程桌面地址") : QStringLiteral("复制连接地址"));
     for (auto *action : {m_connectAction, m_editAction, m_duplicateAction, m_copyAddressAction,
-             m_deleteAction, m_moveMenu->menuAction()}) action->setVisible(isHost);
+             m_moveMenu->menuAction()}) action->setVisible(isHost);
+    m_deleteAction->setVisible(isHost);
+    m_deleteAction->setText(selectedProfiles.size() > 1
+        ? QStringLiteral("删除 %1 台主机").arg(selectedProfiles.size())
+        : QStringLiteral("删除主机"));
     m_newGroupAction->setVisible(!isHost);
     m_newConnectionAction->setVisible(isGroup);
     m_renameGroupAction->setVisible(isGroup && !group.isEmpty());

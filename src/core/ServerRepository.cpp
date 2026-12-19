@@ -590,6 +590,38 @@ bool ServerRepository::deleteServer(const QString &id)
     return true;
 }
 
+bool ServerRepository::deleteServers(const QStringList &ids)
+{
+    QStringList uniqueIds;
+    for (const auto &id : ids) {
+        if (!id.isEmpty() && !uniqueIds.contains(id)) uniqueIds.append(id);
+    }
+    if (uniqueIds.isEmpty()) return false;
+    if (!m_database.transaction()) {
+        setError(QStringLiteral("批量删除服务器"), m_database.lastError().text());
+        return false;
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral("DELETE FROM servers WHERE id=?"));
+    for (const auto &id : uniqueIds) {
+        query.bindValue(0, id);
+        if (!query.exec() || query.numRowsAffected() != 1) {
+            const auto detail = query.lastError().text().isEmpty()
+                ? QStringLiteral("未找到服务器 %1").arg(id) : query.lastError().text();
+            m_database.rollback();
+            setError(QStringLiteral("批量删除服务器"), detail);
+            return false;
+        }
+        query.finish();
+    }
+    if (!m_database.commit()) {
+        setError(QStringLiteral("批量删除服务器"), m_database.lastError().text());
+        m_database.rollback();
+        return false;
+    }
+    return true;
+}
+
 bool ServerRepository::saveKnownHost(const QString &host, quint16 port, const QString &algorithm, const QString &fingerprint)
 {
     const auto now = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);

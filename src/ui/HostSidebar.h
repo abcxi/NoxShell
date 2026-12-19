@@ -43,6 +43,7 @@ signals:
     void serverEditRequested(const ServerProfile &profile);
     void serverDuplicateRequested(const ServerProfile &profile);
     void serverDeleteRequested(const ServerProfile &profile);
+    void serversDeleteRequested(const QVector<ServerProfile> &profiles);
     void serverGroupChanged(const ServerProfile &profile);
     void groupCreateRequested(const QString &name);
     void groupRenameRequested(const QString &oldName, const QString &newName);
@@ -59,6 +60,7 @@ private:
     [[nodiscard]] ServerProfile profileForItem(const QTreeWidgetItem *item) const;
     [[nodiscard]] QTreeWidgetItem *groupItem(const QString &group) const;
     [[nodiscard]] QString groupForItem(const QTreeWidgetItem *item) const;
+    [[nodiscard]] QVector<ServerProfile> selectedServerProfiles() const;
     void showContextMenu(const QPoint &position);
     void rebuildMoveMenu();
 

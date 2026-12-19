@@ -11,6 +11,7 @@
 #include <QList>
 #include <QPointer>
 #include <QStringList>
+#include <QVector>
 
 class QLabel;
 class QTimer;
@@ -75,6 +76,7 @@ private:
     void connectToServer(const ServerProfile &profile);
     void selectAndEditServer(const ServerProfile &profile);
     void selectAndDeleteServer(const ServerProfile &profile);
+    void deleteServers(const QVector<ServerProfile> &profiles);
     void duplicateServer(const ServerProfile &profile);
     void requestMetrics();
     void displayMetrics(const MetricSample &sample);

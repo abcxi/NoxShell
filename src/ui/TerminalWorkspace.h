@@ -78,6 +78,7 @@ signals:
     void homePageVisibilityChanged(bool visible);
     void connectionPageVisibilityChanged(bool visible);
     void savedCredentialsChanged();
+    void serverEditRequested(const ServerProfile &profile);
     void tabsChanged();
     void sessionCommandSubmitted(SshSession *session, const QString &command);
     void splitLayoutChanged(int paneCount);
@@ -136,6 +137,7 @@ private:
     QLabel *m_recentEmptyLabel{};
     QMenu *m_tabMenu{};
     QAction *m_connectAction{};
+    QAction *m_editServerAction{};
     QAction *m_disconnectAction{};
     QAction *m_closeOthersAction{};
     QAction *m_mergeAction{}, *m_unmergeAction{};
