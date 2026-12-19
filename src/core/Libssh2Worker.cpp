@@ -1804,12 +1804,9 @@ bool Libssh2Worker::connectSocket(const QString &host, quint16 port, int timeout
             closesocket(descriptor);
             continue;
         }
-        nonBlocking = 0;
-        if (ioctlsocket(descriptor, FIONBIO, &nonBlocking) != 0) {
-            lastSocketError = WSAGetLastError();
-            closesocket(descriptor);
-            continue;
-        }
+        // Keep the socket non-blocking. libssh2_session_set_blocking(false)
+        // relies on the descriptor returning EAGAIN so each SSH operation can
+        // be resumed by runConnectionOperation within its deadline.
 #else
         if (descriptor < 0) {
             lastSocketError = errno;
@@ -1849,11 +1846,8 @@ bool Libssh2Worker::connectSocket(const QString &host, quint16 port, int timeout
             ::close(descriptor);
             continue;
         }
-        if (fcntl(descriptor, F_SETFL, originalFlags & ~O_NONBLOCK) != 0) {
-            lastSocketError = errno;
-            ::close(descriptor);
-            continue;
-        }
+        // Keep O_NONBLOCK set. The libssh2 session is explicitly non-blocking
+        // and its EAGAIN loop provides the connection/authentication deadline.
 #endif
         // Small interactive packets should not wait for Nagle/delayed ACK.
         // These are best-effort transport hints, not SSH security settings.
