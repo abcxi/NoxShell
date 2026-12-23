@@ -393,9 +393,22 @@ QString terminalStyleSheet(bool dark)
         QTabBar#terminalModeTabs::tab:hover:!selected { background:@hover@; border-color:@border@; }
         QFrame#terminalPaneHeader QToolButton { color:@muted@; background:transparent; border:0; border-radius:4px; padding:0; font-size:14px; }
         QFrame#terminalPaneHeader QToolButton:hover { color:@text@; background:@hover@; }
-        QFrame#terminalPaneHeader QToolButton#monitorToggleButton { background:@raised@; }
-        QFrame#terminalPaneHeader QToolButton#monitorToggleButton:checked { background:@active@; }
+        QFrame#terminalPaneHeader QToolButton#monitorToggleButton { background:transparent; border:0; border-radius:7px; }
+        QFrame#terminalPaneHeader QToolButton#monitorToggleButton:checked { background:transparent; }
         QFrame#terminalPaneHeader QToolButton#monitorToggleButton:hover { background:@hover@; }
+        QWidget#monitorRailControl { background:transparent; }
+        QWidget#monitorRailControl QToolButton#monitorToggleButton {
+            color:@muted@; background:transparent; border:0; border-radius:7px; padding:0;
+        }
+        QWidget#monitorRailControl QToolButton#monitorToggleButton:hover {
+            color:@text@; background:@hover@; border-color:@focusLine@;
+        }
+        QWidget#monitorRailCollapsedControl QToolButton#monitorToggleButton {
+            color:@muted@; background:transparent; border:0; border-radius:7px; padding:0;
+        }
+        QWidget#monitorRailCollapsedControl QToolButton#monitorToggleButton:hover {
+            color:@text@; background:@hover@;
+        }
         QToolButton#terminalPaneCloseButton:hover { color:#DC5265; background:rgba(220,82,101,24); }
         QFrame#terminalPaneHeader QToolButton::menu-indicator { image:none; }
         QWidget#titlebarTabsHost QWidget#terminalTabToolbar { background:transparent; border:0; }
@@ -640,6 +653,9 @@ QString applicationStyleSheet(bool dark)
         QFrame#monitorMetricSummary {
             background: white; border: 1px solid #E1E7EF; border-radius: 5px;
         }
+        QFrame#monitorMetricSummary[collapsed="true"] {
+            background: transparent; border: 0;
+        }
         QFrame#monitorIdentity, QFrame#monitorSystemSummary {
             background: transparent; border: 0; border-bottom: 1px solid #EEF2F6;
         }
@@ -651,6 +667,12 @@ QString applicationStyleSheet(bool dark)
         QLabel#metricTitle { color: #5F6F82; font-size: 12px; }
         QLabel#metricValue { color:#243B53; font-size:15px; font-weight:600; }
         QLabel#metricDetail { color:#78899B; font-size:11px; }
+        QLabel#metricCircularTitle { color:#5F6F82; font-size:12px; font-weight:600; }
+        QLabel#metricCircularDetail { color:#78899B; font-size:11px; }
+        QWidget#monitorCompactDetails QLabel { color:#7B8B9D; font-size:9px; }
+        QLabel#monitorCompactNetwork, QLabel#monitorCompactProcess, QLabel#monitorCompactDisk {
+            background:#FFFFFF; border:1px solid #E1E7EF; border-radius:6px; padding:1px;
+        }
         QFrame#metricCorePanel { background:#F8FAFC; border:1px solid #D9E4EF; border-radius:5px; }
         QLabel#metricCoreName, QLabel#metricCoreValue, QLabel#metricCoreMore { color:#708297; font-size:10px; }
         QLabel#hostItemName { color:#20344B; font-weight:650; }
@@ -950,6 +972,7 @@ QString applicationStyleSheet(bool dark)
         QFrame#networkSectionCard, QFrame#processSectionCard, QFrame#fileSystemSectionCard {
             background:#171F28; border-color:#303D4A;
         }
+        QFrame#monitorMetricSummary[collapsed="true"] { background:transparent; border:0; }
         QWidget#fileToolbar { background:#18212B; border-bottom-color:#303D4A; }
         QLabel#fileWorkspacePlaceholder { color:#7F91A4; background:#151D25; }
         QLabel#fileServerLabel, QLabel#fileStatusLabel { color:#8FA0B2; }
@@ -978,6 +1001,12 @@ QString applicationStyleSheet(bool dark)
         QToolButton#transferQueueButton[active="true"] { background:#173D5D; border-color:#3F83B8; }
         QFrame#monitorIdentity, QFrame#monitorSystemSummary, QFrame#metricRow { border-bottom-color:#2A3542; }
         QFrame#metricCorePanel { background:#1A232D; border-color:#35485B; }
+        QLabel#metricCircularTitle { color:#D5E0EB; }
+        QLabel#metricCircularDetail { color:#91A3B6; }
+        QWidget#monitorCompactDetails QLabel { color:#7B8B9D; font-size:9px; }
+        QLabel#monitorCompactNetwork, QLabel#monitorCompactProcess, QLabel#monitorCompactDisk {
+            background:#20242B; border-color:#303640;
+        }
         QLabel#metricCoreName, QLabel#metricCoreValue, QLabel#metricCoreMore { color:#91A3B6; }
         QTreeWidget#hostList { background:#171F28; }
         QTreeWidget#hostList::item:selected { color:#FFFFFF; background:#174E78; }

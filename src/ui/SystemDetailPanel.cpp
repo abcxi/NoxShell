@@ -59,7 +59,8 @@ SystemDetailPanel::SystemDetailPanel(QWidget *parent)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(10);
 
-    auto *networkCard = new QFrame;
+    m_networkCard = new QFrame;
+    auto *networkCard = m_networkCard;
     networkCard->setObjectName(QStringLiteral("networkSectionCard"));
     auto *networkLayout = new QVBoxLayout(networkCard);
     networkLayout->setContentsMargins(10, 10, 10, 8);
@@ -107,7 +108,8 @@ SystemDetailPanel::SystemDetailPanel(QWidget *parent)
     networkLayout->addWidget(m_networkChart);
     layout->addWidget(networkCard);
 
-    auto *processCard = new QFrame;
+    m_processCard = new QFrame;
+    auto *processCard = m_processCard;
     processCard->setObjectName(QStringLiteral("processSectionCard"));
     auto *processLayout = new QVBoxLayout(processCard);
     processLayout->setContentsMargins(8, 8, 8, 8);
@@ -131,7 +133,8 @@ SystemDetailPanel::SystemDetailPanel(QWidget *parent)
     processLayout->addWidget(m_processList);
     layout->addWidget(processCard);
 
-    auto *fileSystemCard = new QFrame;
+    m_fileSystemCard = new QFrame;
+    auto *fileSystemCard = m_fileSystemCard;
     fileSystemCard->setObjectName(QStringLiteral("fileSystemSectionCard"));
     auto *fileSystemLayout = new QVBoxLayout(fileSystemCard);
     fileSystemLayout->setContentsMargins(8, 10, 8, 8);
@@ -149,12 +152,34 @@ SystemDetailPanel::SystemDetailPanel(QWidget *parent)
     m_fileSystemList->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_fileSystemList->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     fileSystemLayout->addWidget(m_fileSystemList);
-    layout->addWidget(fileSystemCard, 1);
+    layout->addWidget(fileSystemCard);
 
     m_emptyHint = new QLabel(QStringLiteral("等待实时采样数据"));
     m_emptyHint->setObjectName(QStringLiteral("detailMuted"));
     m_emptyHint->setAlignment(Qt::AlignCenter);
     layout->addWidget(m_emptyHint);
+
+    m_compactSummary = new QWidget(this);
+    m_compactSummary->setObjectName(QStringLiteral("monitorCompactDetails"));
+    auto *compactLayout = new QVBoxLayout(m_compactSummary);
+    compactLayout->setContentsMargins(2, 4, 2, 4);
+    compactLayout->setSpacing(3);
+    const auto addCompactLabel = [compactLayout](const QString &objectName) {
+        auto *label = new QLabel;
+        label->setObjectName(objectName);
+        label->setMinimumWidth(0);
+        label->setFixedHeight(28);
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        label->setAlignment(Qt::AlignCenter);
+        label->setWordWrap(true);
+        compactLayout->addWidget(label);
+        return label;
+    };
+    m_compactNetwork = addCompactLabel(QStringLiteral("monitorCompactNetwork"));
+    m_compactProcess = addCompactLabel(QStringLiteral("monitorCompactProcess"));
+    m_compactDisk = addCompactLabel(QStringLiteral("monitorCompactDisk"));
+    m_compactSummary->hide();
+    layout->addWidget(m_compactSummary);
 
     connect(m_networkInterface, &QComboBox::currentIndexChanged, this, [this] { refreshNetwork(); });
     connect(m_processTabs, &QTabBar::currentChanged, this, [this] { refreshProcesses(); });
@@ -211,6 +236,20 @@ void SystemDetailPanel::setSample(const MetricSample &sample)
     refreshProcesses();
     refreshFileSystems();
     m_emptyHint->setVisible(sample.networkRates.isEmpty() && sample.processes.isEmpty() && sample.disks.isEmpty());
+    updateCompactSummary();
+}
+
+void SystemDetailPanel::setCompact(bool compact)
+{
+    if (m_compact == compact) return;
+    m_compact = compact;
+    if (m_networkCard) m_networkCard->setVisible(!compact);
+    if (m_processCard) m_processCard->setVisible(!compact);
+    if (m_fileSystemCard) m_fileSystemCard->setVisible(!compact);
+    if (m_emptyHint) m_emptyHint->setVisible(!compact && m_sample.networkRates.isEmpty()
+        && m_sample.processes.isEmpty() && m_sample.disks.isEmpty());
+    if (m_compactSummary) m_compactSummary->setVisible(compact);
+    updateCompactSummary();
 }
 
 void SystemDetailPanel::reset(const QString &detail)
@@ -228,7 +267,43 @@ void SystemDetailPanel::reset(const QString &detail)
     m_processList->clear();
     m_fileSystemList->clear();
     m_emptyHint->setText(detail);
-    m_emptyHint->show();
+    m_emptyHint->setVisible(!m_compact);
+    updateCompactSummary();
+}
+
+void SystemDetailPanel::updateCompactSummary()
+{
+    if (!m_compactSummary) return;
+    auto setSummary = [](QLabel *label, const QString &text) {
+        if (!label) return;
+        label->setToolTip(text);
+        label->setText(text);
+    };
+    const auto compactRate = [](QString value) {
+        value.remove(QChar(0x2191));
+        value.remove(QChar(0x2193));
+        value = value.trimmed();
+        value.replace(QStringLiteral(" KB/s"), QStringLiteral("K"));
+        value.replace(QStringLiteral(" MB/s"), QStringLiteral("M"));
+        return value;
+    };
+    const QString upload = compactRate(m_uploadRate ? m_uploadRate->text() : QStringLiteral("↑ --"));
+    const QString download = compactRate(m_downloadRate ? m_downloadRate->text() : QStringLiteral("↓ --"));
+    setSummary(m_compactNetwork, QStringLiteral("网\n↑%1 ↓%2").arg(upload, download));
+
+    QString processText = QStringLiteral("进程\n--");
+    if (m_processList && m_processList->topLevelItemCount() > 0) {
+        const auto *item = m_processList->topLevelItem(0);
+        processText = QStringLiteral("进程\n%1 %2").arg(item->text(0).left(6), item->text(1));
+    }
+    setSummary(m_compactProcess, processText);
+
+    QString diskText = QStringLiteral("磁盘\n--");
+    if (m_fileSystemList && m_fileSystemList->topLevelItemCount() > 0) {
+        const auto *item = m_fileSystemList->topLevelItem(0);
+        diskText = QStringLiteral("磁盘\n%1 %2").arg(item->text(0).left(4), item->text(1).left(7));
+    }
+    setSummary(m_compactDisk, diskText);
 }
 
 SystemDetailPanel::ViewState SystemDetailPanel::viewState() const

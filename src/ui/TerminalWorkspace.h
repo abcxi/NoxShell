@@ -57,9 +57,11 @@ public:
     void closeServer(const QString &serverId);
     void setFileWorkspaceVisible(bool visible);
     void setMonitorVisible(bool visible);
+    void setMonitorToggleHost(QWidget *host);
     void setServerManager(QWidget *manager);
     void showServerManager();
     void showCredentialManager();
+    void showQuickConnect();
     void openLocalTerminal(bool startNow = true, const ServerProfile &localOptions = {});
     void initializeStartup(const ServerProfile &localOptions = {});
     void showSettings(QWidget *page);
@@ -135,6 +137,8 @@ private:
     QWidget *m_sessionsPage{};
     QWidget *m_tabToolbar{};
     QToolButton *m_monitorToggleButton{};
+    QPointer<QWidget> m_monitorToggleHost;
+    bool m_monitorVisible{false};
     QTreeWidget *m_recentLogins{};
     QLabel *m_recentEmptyLabel{};
     QMenu *m_tabMenu{};

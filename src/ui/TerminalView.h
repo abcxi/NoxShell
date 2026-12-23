@@ -165,6 +165,7 @@ private:
     bool m_cursorBlink{true}, m_cursorOn{true};
     int m_cursorShape{}, m_imageOpacity{20};
     QString m_paletteName, m_imageFit;
+    QColor m_foregroundOverride;
     QPixmap m_backgroundImage;
     QList<QPair<QRegularExpression,QColor>> m_highlightRules;
     bool m_customHighlightsEnabled{true};

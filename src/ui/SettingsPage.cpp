@@ -176,6 +176,43 @@ void SettingsPage::buildAppearance()
     auto *preview=new TerminalView; preview->setObjectName("settingsTerminalPreview"); preview->setFixedHeight(155); preview->feedText("\x1b[32muser@noxshell\x1b[0m:~$ ls\r\n\x1b[34mDocuments  Downloads\x1b[0m\r\nINFO  Terminal theme preview\r\n"); preview->setEnabled(false); p->insertWidget(p->count()-1,preview);
     g=section(p,"字体与光标"); auto *font=new QFontComboBox; font->setObjectName("setting_terminal_fontFamily"); font->setFontFilters(QFontComboBox::MonospacedFonts); font->setCurrentFont(QFont(AppSettings::value("terminal/fontFamily").toString().isEmpty()?TerminalView::defaultAppearance().fontFamily:AppSettings::value("terminal/fontFamily").toString())); card(g,"字体","等宽字体可保证终端网格对齐。",font); connect(font,&QFontComboBox::currentFontChanged,this,[](const QFont &f){AppSettings::instance()->setValue("terminal/fontFamily",f.family());});
     choice(g,"terminal/fontWeight","字重",{"Regular","Medium","Bold"},{"400","500","700"}); number(g,"terminal/fontSize","字号",8,32,"同时调整终端和文件编辑器的文字大小。");
+    auto *foregroundRow = new QWidget;
+    auto *foregroundLayout = new QHBoxLayout(foregroundRow);
+    foregroundLayout->setContentsMargins(0, 0, 0, 0);
+    foregroundLayout->setSpacing(6);
+    auto *foregroundButton = new QPushButton;
+    foregroundButton->setObjectName("setting_terminal_foregroundColor");
+    foregroundButton->setAccessibleName("默认字体颜色");
+    auto *foregroundReset = new QPushButton("跟随色板");
+    foregroundReset->setObjectName("reset_terminal_foregroundColor");
+    foregroundLayout->addWidget(foregroundButton, 1);
+    foregroundLayout->addWidget(foregroundReset);
+    card(g, "默认字体颜色", "仅影响终端没有显式 ANSI 颜色的文字；选择跟随色板可恢复自动颜色。", foregroundRow);
+    const auto refreshForeground = [foregroundButton] {
+        const auto value = AppSettings::value("terminal/foregroundColor").toString();
+        const QColor color(value);
+        if (!color.isValid()) {
+            foregroundButton->setText("跟随终端色板");
+            foregroundButton->setStyleSheet({});
+            return;
+        }
+        foregroundButton->setText(color.name(QColor::HexRgb).toUpper());
+        const auto textColor = color.lightness() < 150 ? QStringLiteral("#FFFFFF") : QStringLiteral("#20242B");
+        foregroundButton->setStyleSheet(QStringLiteral("QPushButton { background:%1; color:%2; border:1px solid %3; }")
+            .arg(color.name(QColor::HexRgb), textColor, color.darker(125).name(QColor::HexRgb)));
+    };
+    refreshForeground();
+    connect(foregroundButton, &QPushButton::clicked, this, [this, preview] {
+        const auto current = QColor(AppSettings::value("terminal/foregroundColor").toString());
+        const auto initial = current.isValid() ? current
+            : preview->paletteColors().foreground;
+        const auto color = QColorDialog::getColor(initial, this, "默认字体颜色");
+        if (color.isValid()) AppSettings::instance()->setValue("terminal/foregroundColor", color.name(QColor::HexRgb));
+    });
+    connect(foregroundReset, &QPushButton::clicked, this, [] {
+        AppSettings::instance()->setValue("terminal/foregroundColor", QString{});
+    });
+    watchSetting(foregroundButton, "terminal/foregroundColor", refreshForeground);
     watchSetting(font, "terminal/fontFamily", [font] {const auto family=AppSettings::value("terminal/fontFamily").toString();font->setCurrentFont(QFont(family.isEmpty()?TerminalView::defaultAppearance().fontFamily:family));});
     auto *spacing=new QDoubleSpinBox; spacing->setObjectName("setting_terminal_lineSpacing"); spacing->setRange(1,2); spacing->setSingleStep(.05); spacing->setDecimals(2); spacing->setValue(AppSettings::value("terminal/lineSpacing").toDouble()); card(g,"行间距",{},spacing); connect(spacing,&QDoubleSpinBox::valueChanged,this,[](double d){AppSettings::instance()->setValue("terminal/lineSpacing",d);});
     choice(g,"terminal/cursorShape","光标形状",{"遵循 Shell","方块","竖线","下划线"},{"shell","block","beam","underline"}); toggle(g,"terminal/cursorBlink","光标闪烁","聚焦终端时闪烁光标。");

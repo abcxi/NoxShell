@@ -11,12 +11,85 @@
 #include <QVBoxLayout>
 #include <QApplication>
 #include <QGuiApplication>
+#include <QPainter>
 #include <QHideEvent>
 #include <QScreen>
 #include <QTimer>
 
 namespace noxshell::ui {
 namespace { constexpr int kSummaryHeight = 44; }
+
+class CircularMetricProgress final : public QWidget {
+public:
+    explicit CircularMetricProgress(const QColor &accent, QWidget *parent = nullptr)
+        : QWidget(parent), m_accent(accent)
+    {
+        setObjectName(QStringLiteral("metricCircularProgress"));
+        setFixedSize(56, 56);
+        setAttribute(Qt::WA_OpaquePaintEvent, false);
+    }
+
+    void setValue(int value, const QString &text)
+    {
+        m_value = qBound(0, value, 100);
+        m_text = text;
+        update();
+    }
+
+    void setContent(const QString &title, const QString &text, const QString &detail)
+    {
+        m_title = title;
+        m_text = text;
+        m_detail = detail;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const int diameter = qMin(width(), height()) - 8;
+        const QRectF ring((width() - diameter) / 2.0, (height() - diameter) / 2.0,
+            diameter, diameter);
+        const auto theme = workspaceColors(isApplicationDarkTheme());
+        QPen track(theme.line, 5, Qt::SolidLine, Qt::RoundCap);
+        painter.setPen(track);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawArc(ring, 90 * 16, -360 * 16);
+        QPen progress(m_accent, 5, Qt::SolidLine, Qt::RoundCap);
+        painter.setPen(progress);
+        painter.drawArc(ring, 90 * 16, -qRound(360.0 * m_value / 100.0) * 16);
+        auto titleFont = painter.font();
+        titleFont.setPointSize(width() <= 48 ? 7 : 8);
+        titleFont.setWeight(QFont::Medium);
+        painter.setFont(titleFont);
+        painter.setPen(theme.muted);
+        painter.drawText(QRectF(2, height() * 0.14, width() - 4, height() * 0.28), Qt::AlignCenter, m_title);
+
+        auto valueFont = painter.font();
+        valueFont.setPointSize(width() <= 48 ? 9 : 11);
+        valueFont.setWeight(QFont::DemiBold);
+        painter.setFont(valueFont);
+        painter.setPen(theme.text);
+        painter.drawText(QRectF(2, height() * 0.39, width() - 4, height() * 0.35), Qt::AlignCenter,
+            m_text.isEmpty() ? QStringLiteral("--") : m_text);
+        auto detailFont = painter.font();
+        detailFont.setPointSize(width() <= 48 ? 6 : 7);
+        detailFont.setWeight(QFont::Normal);
+        painter.setFont(detailFont);
+        painter.setPen(theme.muted);
+        const auto detail = painter.fontMetrics().elidedText(m_detail, Qt::ElideRight, width() - 4);
+        painter.drawText(QRectF(2, height() * 0.70, width() - 4, height() * 0.22), Qt::AlignCenter, detail);
+    }
+
+private:
+    QColor m_accent;
+    int m_value{};
+    QString m_title;
+    QString m_text;
+    QString m_detail;
+};
 
 MetricCard::MetricCard(const QString &title, const QColor &accent, QWidget *parent)
     : QFrame(parent)
@@ -30,17 +103,18 @@ MetricCard::MetricCard(const QString &title, const QColor &accent, QWidget *pare
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
-    auto *summaryRow = new QWidget;
+    m_summaryRow = new QWidget;
+    auto *summaryRow = m_summaryRow;
     summaryRow->setObjectName(QStringLiteral("metricSummaryRow"));
     summaryRow->setFixedHeight(kSummaryHeight);
     auto *valueRow = new QHBoxLayout(summaryRow);
     valueRow->setContentsMargins(12, 7, 12, 9);
     valueRow->setSpacing(4);
 
-    auto *titleLabel = new QLabel(title);
-    titleLabel->setObjectName(QStringLiteral("metricTitle"));
-    titleLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
-    titleLabel->setMinimumWidth(26);
+    m_title = new QLabel(title);
+    m_title->setObjectName(QStringLiteral("metricTitle"));
+    m_title->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
+    m_title->setMinimumWidth(26);
     m_value = new QLabel(QStringLiteral("--"));
     m_value->setObjectName(QStringLiteral("metricValue"));
     m_value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -51,7 +125,7 @@ MetricCard::MetricCard(const QString &title, const QColor &accent, QWidget *pare
     m_detail->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_detail->setMinimumWidth(0);
     m_detail->installEventFilter(this);
-    valueRow->addWidget(titleLabel);
+    valueRow->addWidget(m_title);
 
     m_progress = new QProgressBar;
     m_progress->setObjectName(QStringLiteral("metricProgress"));
@@ -72,6 +146,25 @@ MetricCard::MetricCard(const QString &title, const QColor &accent, QWidget *pare
     readings->addWidget(m_detail, 1);
     readings->addWidget(m_value);
     valueRow->addWidget(m_progress, 1, Qt::AlignVCenter);
+    m_circularProgress = new CircularMetricProgress(m_accent, summaryRow);
+    m_circularProgress->hide();
+    auto *circularDetails = new QWidget(summaryRow);
+    m_circularDetails = circularDetails;
+    auto *circularLayout = new QVBoxLayout(circularDetails);
+    circularLayout->setContentsMargins(0, 0, 0, 0);
+    circularLayout->setSpacing(2);
+    m_circularTitle = new QLabel(title, circularDetails);
+    m_circularTitle->setObjectName(QStringLiteral("metricCircularTitle"));
+    m_circularTitle->setProperty("metricCircularTitle", true);
+    m_circularDetail = new QLabel(circularDetails);
+    m_circularDetail->setObjectName(QStringLiteral("metricCircularDetail"));
+    m_circularDetail->setWordWrap(true);
+    m_circularDetail->setProperty("metricCircularDetail", true);
+    circularLayout->addWidget(m_circularTitle);
+    circularLayout->addWidget(m_circularDetail);
+    circularDetails->hide();
+    valueRow->addWidget(m_circularProgress, 0, Qt::AlignVCenter);
+    valueRow->addWidget(circularDetails, 1, Qt::AlignVCenter);
     layout->addWidget(summaryRow);
 
     m_corePanel = new QFrame(this, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
@@ -125,6 +218,53 @@ void MetricCard::applyProgressStyle()
     }
 }
 
+void MetricCard::setCircular(bool enabled)
+{
+    if (m_circular == enabled) return;
+    m_circular = enabled;
+    updateCircularLayout();
+}
+
+void MetricCard::setCompact(bool compact)
+{
+    if (m_compact == compact) return;
+    m_compact = compact;
+    updateCircularLayout();
+}
+
+void MetricCard::updateCircularLayout()
+{
+    if (!m_summaryRow || !m_title || !m_progress || !m_circularProgress || !m_circularDetails) return;
+    const bool circular = m_circular;
+    const bool showDetails = false;
+    const int circularHeight = m_compact ? 58 : 76;
+    m_summaryRow->setFixedHeight(circular ? circularHeight : kSummaryHeight);
+    setFixedHeight(circular ? circularHeight : kSummaryHeight);
+    m_title->setVisible(!circular);
+    m_progress->setVisible(!circular);
+    m_circularProgress->setVisible(circular);
+    m_circularDetails->setVisible(showDetails);
+    const int circularSize = m_compact ? 46 : 56;
+    m_circularProgress->setFixedSize(circular ? circularSize : 0, circular ? circularSize : 0);
+    m_circularProgress->setToolTip(m_detailText);
+    if (circular) {
+        m_circularProgress->setContent(m_title->text(), m_value->text(), m_detailText);
+        m_circularTitle->setText(m_title->text());
+        m_circularDetail->setText(m_detailText);
+    }
+    if (circular) {
+        const auto margins = qobject_cast<QHBoxLayout *>(m_summaryRow->layout());
+        if (margins) {
+            const int horizontal = m_compact ? 1 : 2;
+            margins->setContentsMargins(horizontal, m_compact ? 6 : 7, horizontal, m_compact ? 6 : 9);
+        }
+    } else if (auto *margins = qobject_cast<QHBoxLayout *>(m_summaryRow->layout())) {
+        margins->setContentsMargins(12, 7, 12, 9);
+    }
+    m_summaryRow->updateGeometry();
+    updateGeometry();
+}
+
 void MetricCard::setValue(const QString &value, const QString &detail, int progress)
 {
     m_value->setText(value);
@@ -134,6 +274,12 @@ void MetricCard::setValue(const QString &value, const QString &detail, int progr
     setToolTip(m_progress->format());
     m_progress->setAccessibleDescription(m_progress->format());
     m_progress->setValue(qBound(0, progress, 100));
+    if (m_circularProgress) {
+        m_circularProgress->setValue(m_progress->value(), value);
+        m_circularProgress->setContent(m_title->text(), value, detail);
+        m_circularProgress->setToolTip(m_progress->format());
+    }
+    if (m_circularDetail) m_circularDetail->setText(detail);
 }
 
 void MetricCard::setCoreValues(const QVector<double> &values)

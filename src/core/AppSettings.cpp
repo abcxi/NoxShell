@@ -43,6 +43,7 @@ QVariantMap AppSettings::defaults()
         {"terminal/lineSpacing", 1.05}, {"terminal/autoEnglishInput", true},
         {"terminal/fontWeight", 400}, {"terminal/cursorShape", "shell"},
         {"terminal/cursorBlink", true}, {"terminal/palette", "follow"},
+        {"terminal/foregroundColor", ""},
         {"terminal/backgroundImage", ""}, {"terminal/backgroundOpacity", 20},
         {"terminal/backgroundFit", "cover"}, {"files/overwrite", "ask"},
         {"files/autoSave", false}, {"agent/notifications", false},
@@ -126,6 +127,14 @@ QVariant checkedSetting(const QString &key,const QVariant &input)
             ids.insert(id);
         }
         return doc.toJson(QJsonDocument::Compact);
+    }
+    if (key == "terminal/foregroundColor") {
+        if (input.typeId() != QMetaType::QString) return {};
+        const auto text = input.toString().trimmed();
+        if (text.isEmpty()) return QString{};
+        const QColor color(text);
+        if (!color.isValid()) return {};
+        return color.name(QColor::HexRgb);
     }
     const auto defaults=AppSettings::defaults();
     if(!defaults.contains(key) && key!="terminal/fontFamily")return {};

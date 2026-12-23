@@ -18,21 +18,27 @@
 #include "HostSidebar.h"
 
 #include <QApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QSplitter>
 #include <QHeaderView>
 #include <QGuiApplication>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
 #include <QProxyStyle>
+#include <QPushButton>
 #include <QSignalBlocker>
 #include <QScopedValueRollback>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTimer>
@@ -266,7 +272,10 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     m_monitorToggleButton->installEventFilter(this);
     m_monitorToggleButton->hide();
     setMonitorVisible(false);
-    connect(m_monitorToggleButton, &QToolButton::clicked, this, &TerminalWorkspace::monitorVisibilityRequested);
+    connect(m_monitorToggleButton, &QToolButton::clicked, this, [this](bool checked) {
+        Q_UNUSED(checked);
+        emit monitorVisibilityRequested(!m_monitorVisible);
+    });
 
     m_emptyPage = new QWidget;
     m_emptyPage->setObjectName(QStringLiteral("terminalRecentPage"));
@@ -304,6 +313,11 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     historyLayout->addWidget(recentHint);
     historyLayout->addWidget(m_recentLogins, 1);
     historyLayout->addWidget(m_recentEmptyLabel, 1);
+    auto *quickConnectHome = new QPushButton(QStringLiteral("快速连接"), historyPage);
+    quickConnectHome->setObjectName(QStringLiteral("quickConnectHomeButton"));
+    quickConnectHome->setToolTip(QStringLiteral("搜索最近成功连接的 SSH 主机（Ctrl+K）"));
+    historyLayout->addWidget(quickConnectHome, 0, Qt::AlignRight);
+    connect(quickConnectHome, &QPushButton::clicked, this, &TerminalWorkspace::showQuickConnect);
     m_serverManagerPage = new QWidget;
     auto *managerLayout = new QVBoxLayout(m_serverManagerPage);
     managerLayout->setContentsMargins(0, 16, 0, 0);
@@ -390,7 +404,26 @@ TerminalWorkspace::TerminalWorkspace(ServerRepository *repository, CredentialSto
     newTabButton->setIcon(QIcon(QStringLiteral(":/assets/add.svg")));
     connect(newTabButton, &QToolButton::clicked, this, &TerminalWorkspace::showServerManager);
     newTabButton->setFixedSize(28, 28);
+    auto *quickConnectButton = new QToolButton(toolbar);
+    quickConnectButton->setObjectName(QStringLiteral("terminalQuickConnectButton"));
+    quickConnectButton->setText(QStringLiteral("快速连接"));
+    quickConnectButton->setToolTip(QStringLiteral("搜索最近成功连接的 SSH 主机（Ctrl+K）"));
+    quickConnectButton->setAccessibleName(QStringLiteral("快速连接"));
+    quickConnectButton->setFixedHeight(28);
+    connect(quickConnectButton, &QToolButton::clicked, this, &TerminalWorkspace::showQuickConnect);
+    toolbarLayout->addWidget(quickConnectButton);
     toolbar->setControls(m_tabs, newTabButton);
+
+    const auto addQuickConnectShortcut = [this](const QKeySequence &sequence, const QString &name) {
+        auto *shortcut = new QShortcut(sequence, this);
+        shortcut->setObjectName(name);
+        shortcut->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(shortcut, &QShortcut::activated, this, &TerminalWorkspace::showQuickConnect);
+    };
+    addQuickConnectShortcut(QKeySequence(Qt::CTRL | Qt::Key_K), QStringLiteral("quickConnectShortcut"));
+#ifdef Q_OS_MACOS
+    addQuickConnectShortcut(QKeySequence(Qt::META | Qt::Key_K), QStringLiteral("quickConnectMacShortcut"));
+#endif
 
     m_stack = new QStackedWidget;
     m_stack->setObjectName(QStringLiteral("terminalSessionStack"));
@@ -579,6 +612,104 @@ void TerminalWorkspace::showCredentialManager()
     // Keeping this navigation separate from session tabs preserves active SSH work.
     m_homeTabs->setCurrentIndex(1);
     m_viewStack->setCurrentWidget(m_emptyPage);
+}
+
+void TerminalWorkspace::showQuickConnect()
+{
+    if (!m_repository) return;
+
+    const auto history = m_repository->loadRecentLogins(200);
+    const auto servers = m_repository->loadServers();
+    QHash<QString, ServerProfile> profiles;
+    for (const auto &profile : servers) {
+        if (profile.connectionMode == ConnectionMode::Ssh) profiles.insert(profile.id, profile);
+    }
+    if (profiles.isEmpty()) {
+        showServerManager();
+        return;
+    }
+    QVector<LoginHistoryEntry> recent;
+    recent.reserve(20);
+    for (const auto &entry : history) {
+        if (!profiles.contains(entry.serverId)) continue;
+        recent.append(entry);
+        if (recent.size() == 20) break;
+    }
+
+    QDialog dialog(window() ? window() : this);
+    dialog.setObjectName(QStringLiteral("quickConnectDialog"));
+    dialog.setWindowTitle(QStringLiteral("快速连接"));
+    dialog.setMinimumSize(620, 430);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *hint = new QLabel(QStringLiteral("搜索最近成功的 SSH 连接。上下键选择，Enter 打开，Esc 关闭。"), &dialog);
+    hint->setObjectName(QStringLiteral("quickConnectHint"));
+    hint->setTextFormat(Qt::PlainText);
+    layout->addWidget(hint);
+    auto *search = new QLineEdit(&dialog);
+    search->setObjectName(QStringLiteral("quickConnectSearch"));
+    search->setPlaceholderText(QStringLiteral("搜索名称、主机、端口或用户名"));
+    search->setClearButtonEnabled(true);
+    layout->addWidget(search);
+    auto *list = new QListWidget(&dialog);
+    list->setObjectName(QStringLiteral("quickConnectList"));
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    list->setUniformItemSizes(true);
+    layout->addWidget(list, 1);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    auto *open = buttons->addButton(QStringLiteral("打开"), QDialogButtonBox::AcceptRole);
+    open->setObjectName(QStringLiteral("quickConnectOpenButton"));
+    open->setDefault(true);
+    layout->addWidget(buttons);
+
+    const auto refresh = [&, recent, profiles] {
+        const auto needle = search->text().trimmed();
+        list->clear();
+        for (const auto &entry : recent) {
+            const auto profile = profiles.value(entry.serverId);
+            if (profile.id.isEmpty()) continue;
+            const auto haystack = QStringList{profile.name, profile.host,
+                QString::number(profile.port), profile.user}.join(QStringLiteral(" "));
+            if (!needle.isEmpty() && !haystack.contains(needle, Qt::CaseInsensitive)) continue;
+            auto *item = new QListWidgetItem(QStringLiteral("%1  ·  %2@%3:%4")
+                .arg(profile.name, profile.user, profile.host).arg(profile.port), list);
+            item->setData(Qt::UserRole, profile.id);
+            item->setToolTip(QStringLiteral("最近连接：%1").arg(entry.connectedAt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
+        }
+        if (list->count() > 0) {
+            list->setCurrentRow(0);
+            open->setEnabled(true);
+        } else {
+            open->setEnabled(false);
+        }
+    };
+    connect(search, &QLineEdit::textChanged, &dialog, refresh);
+    connect(search, &QLineEdit::returnPressed, &dialog, [list, &dialog] {
+        if (list->currentItem()) dialog.accept();
+    });
+    const auto moveSelection = [list](int delta) {
+        if (list->count() == 0) return;
+        const auto current = qMax(0, list->currentRow());
+        list->setCurrentRow(qBound(0, current + delta, list->count() - 1));
+        list->scrollToItem(list->currentItem());
+    };
+    auto *up = new QShortcut(QKeySequence(Qt::Key_Up), &dialog);
+    auto *down = new QShortcut(QKeySequence(Qt::Key_Down), &dialog);
+    up->setContext(Qt::WidgetWithChildrenShortcut);
+    down->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(up, &QShortcut::activated, &dialog, [moveSelection] { moveSelection(-1); });
+    connect(down, &QShortcut::activated, &dialog, [moveSelection] { moveSelection(1); });
+    connect(list, &QListWidget::itemDoubleClicked, &dialog, [&dialog](QListWidgetItem *) { dialog.accept(); });
+    connect(list, &QListWidget::currentItemChanged, &dialog, [open](QListWidgetItem *current) {
+        open->setEnabled(current != nullptr);
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    refresh();
+    search->setFocus();
+    if (dialog.exec() != QDialog::Accepted || !list->currentItem()) return;
+    const auto profile = profiles.value(list->currentItem()->data(Qt::UserRole).toString());
+    if (!profile.id.isEmpty()) openOrActivate(profile, true);
 }
 
 bool TerminalWorkspace::isHomePageVisible() const
@@ -816,10 +947,26 @@ void TerminalWorkspace::setFileWorkspaceVisible(bool visible)
 
 void TerminalWorkspace::setMonitorVisible(bool visible)
 {
+    m_monitorVisible = visible;
     const auto label = visible ? QStringLiteral("隐藏实时监控栏") : QStringLiteral("显示实时监控栏");
     m_monitorToggleButton->setChecked(visible);
+    if (visible) {
+        m_monitorToggleButton->setIcon(QIcon(QStringLiteral(":/assets/monitor-chevron-left.svg")));
+        m_monitorToggleButton->setIconSize(QSize(18, 18));
+    } else {
+        m_monitorToggleButton->setIcon(terminalToolIcon(QStringLiteral(":/assets/traffic-observation.svg")));
+        m_monitorToggleButton->setIconSize(QSize(19, 19));
+    }
     m_monitorToggleButton->setToolTip(label);
     m_monitorToggleButton->setAccessibleName(label);
+    if (isConnectionPageVisible()) positionMonitorToggle();
+    else m_monitorToggleButton->hide();
+}
+
+void TerminalWorkspace::setMonitorToggleHost(QWidget *host)
+{
+    m_monitorToggleHost = host;
+    positionMonitorToggle();
 }
 
 void TerminalWorkspace::setPaneFileWorkspaceVisible(QWidget *pane, bool visible)
@@ -987,7 +1134,13 @@ bool TerminalWorkspace::eventFilter(QObject *watched, QEvent *event)
     if (watched == m_monitorToggleButton) {
         if (event->type() == QEvent::PaletteChange || event->type() == QEvent::StyleChange
             || event->type() == QEvent::ApplicationPaletteChange) {
-            m_monitorToggleButton->setIcon(terminalToolIcon(QStringLiteral(":/assets/traffic-observation.svg")));
+            if (m_monitorToggleButton->isVisible()) {
+                m_monitorToggleButton->setIcon(QIcon(QStringLiteral(":/assets/monitor-chevron-left.svg")));
+                m_monitorToggleButton->setIconSize(QSize(18, 18));
+            } else {
+                m_monitorToggleButton->setIcon(terminalToolIcon(QStringLiteral(":/assets/traffic-observation.svg")));
+                m_monitorToggleButton->setIconSize(QSize(19, 19));
+            }
         }
         return QWidget::eventFilter(watched, event);
     }
@@ -1071,23 +1224,23 @@ void TerminalWorkspace::updateSplitBorders(QWidget *page)
 
 void TerminalWorkspace::positionMonitorToggle()
 {
-    QWidget *slot = nullptr;
-    if (!isHomePageVisible()) {
+    QWidget *parent = m_monitorToggleHost;
+    if (!parent && isConnectionPageVisible()) {
         for (auto *pane : panes(m_stack->currentWidget())) {
             if (pane->isHidden()) continue;
-            auto *candidate = pane->findChild<QWidget *>(QStringLiteral("terminalMonitorToggleSlot"));
-            if (candidate && candidate->isVisibleTo(pane)) {
-                slot = candidate;
-                break;
-            }
+            parent = pane->findChild<QWidget *>(QStringLiteral("terminalMonitorToggleSlot"));
+            if (parent && parent->isVisibleTo(pane)) break;
+            parent = nullptr;
         }
     }
-    auto *parent = slot ? slot : this;
     if (m_monitorToggleButton->parentWidget() != parent) {
         m_monitorToggleButton->setParent(parent);
-        m_monitorToggleButton->move(0, 0);
     }
-    m_monitorToggleButton->setVisible(slot != nullptr);
+    if (parent) {
+        m_monitorToggleButton->move((parent->width() - m_monitorToggleButton->width()) / 2,
+            (parent->height() - m_monitorToggleButton->height()) / 2);
+    }
+    m_monitorToggleButton->setVisible(parent != nullptr && isConnectionPageVisible());
 }
 
 void TerminalWorkspace::updateTabPresentation(QWidget *page)

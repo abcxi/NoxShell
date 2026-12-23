@@ -14,6 +14,7 @@
 #include <QVector>
 
 class QLabel;
+class QFrame;
 class QTimer;
 class QPushButton;
 class QToolButton;
@@ -106,6 +107,10 @@ private:
     QAction *m_darkThemeAction{};
     QToolButton *m_maximizeWindowButton{};
     QWidget *m_monitorRail{};
+    QSplitter *m_mainWorkspaceSplitter{};
+    QFrame *m_monitorIdentity{};
+    QFrame *m_monitorSystemInfo{};
+    QWidget *m_monitorDetails{};
     bool m_connectionPageVisible{false};
     bool m_monitorVisibleBeforeNavigation{false};
     MetricCard *m_cpuCard{};

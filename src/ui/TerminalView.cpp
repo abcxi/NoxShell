@@ -318,6 +318,7 @@ void TerminalView::applyPreferences()
     const auto shape=AppSettings::value("terminal/cursorShape").toString();
     m_cursorShape=shape=="block"?2:shape=="underline"?4:shape=="beam"?6:0;
     m_paletteName=AppSettings::value("terminal/palette").toString();
+    m_foregroundOverride = QColor(AppSettings::value("terminal/foregroundColor").toString());
     m_imageFit=AppSettings::value("terminal/backgroundFit").toString();
     m_imageOpacity=qBound(0,AppSettings::value("terminal/backgroundOpacity").toInt(),100);
     m_backgroundImage=readBackgroundImage(AppSettings::value("terminal/backgroundImage").toString());
@@ -498,6 +499,7 @@ TerminalColors TerminalView::paletteColors() const
         colors.foreground = QColor("#F8F8F2");
         colors.cursor = QColor("#BD93F9");
     }
+    if (m_foregroundOverride.isValid()) colors.foreground = m_foregroundOverride;
     return colors;
 }
 

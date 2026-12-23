@@ -44,6 +44,7 @@
 #include <QSizePolicy>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QStyleHints>
 #include <QTimer>
 #include <QToolBar>
@@ -533,7 +534,6 @@ void MainWindow::updateThemePresentation()
 void MainWindow::setMonitorVisible(bool visible)
 {
     if (!m_monitorRail) return;
-    if (!m_connectionPageVisible) visible = false;
     m_monitorRail->setVisible(visible);
     if (m_terminalWorkspace) m_terminalWorkspace->setMonitorVisible(visible);
 }
@@ -558,6 +558,7 @@ QWidget *MainWindow::createWorkspace()
     layout->setSpacing(0);
 
     auto *mainSplitter = new QSplitter(Qt::Horizontal);
+    m_mainWorkspaceSplitter = mainSplitter;
     mainSplitter->setObjectName(QStringLiteral("mainWorkspaceSplitter"));
     mainSplitter->setChildrenCollapsible(false);
     mainSplitter->addWidget(createMetricStrip());
@@ -590,6 +591,7 @@ QWidget *MainWindow::createMetricStrip()
     railLayout->setSpacing(0);
 
     auto *identity = new QFrame;
+    m_monitorIdentity = identity;
     identity->setObjectName(QStringLiteral("monitorIdentity"));
     auto *identityLayout = new QVBoxLayout(identity);
     identityLayout->setContentsMargins(11, 6, 10, 6);
@@ -634,7 +636,9 @@ QWidget *MainWindow::createMetricStrip()
     layout->setSpacing(10);
 
     m_cpuCard = new MetricCard(QStringLiteral("CPU"), QColor(QStringLiteral("#006EFF")));
+    m_cpuCard->setCircular(true);
     m_memoryCard = new MetricCard(QStringLiteral("内存"), QColor(QStringLiteral("#8B5CF6")));
+    m_memoryCard->setCircular(true);
     m_loadCard = new MetricCard(QStringLiteral("负载"), QColor(QStringLiteral("#00A870")));
     auto *summary = new QFrame;
     summary->setObjectName(QStringLiteral("monitorMetricSummary"));
@@ -648,6 +652,7 @@ QWidget *MainWindow::createMetricStrip()
     summaryLayout->addWidget(identity);
 
     auto *systemInfo = new QFrame;
+    m_monitorSystemInfo = systemInfo;
     systemInfo->setObjectName(QStringLiteral("monitorSystemSummary"));
     auto *systemInfoLayout = new QVBoxLayout(systemInfo);
     systemInfoLayout->setContentsMargins(11, 7, 10, 7);
@@ -667,13 +672,22 @@ QWidget *MainWindow::createMetricStrip()
     systemInfoLayout->addLayout(uptimeRow);
     summaryLayout->addWidget(systemInfo);
 
+    auto *metricCards = new QWidget(summary);
+    metricCards->setObjectName(QStringLiteral("monitorMetricCards"));
+    auto *metricCardsLayout = new QBoxLayout(QBoxLayout::LeftToRight, metricCards);
+    metricCardsLayout->setContentsMargins(0, 0, 0, 0);
+    metricCardsLayout->setSpacing(2);
     for (auto *card : {m_cpuCard, m_memoryCard, m_loadCard}) {
-        summaryLayout->addWidget(card);
+        card->setCircular(true);
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        metricCardsLayout->addWidget(card, 1);
     }
+    summaryLayout->addWidget(metricCards);
     m_loadCard->setProperty("lastRow", true);
     layout->addWidget(summary);
 
     auto *monitorDetails = createMonitorWorkspace();
+    m_monitorDetails = monitorDetails;
     layout->addWidget(monitorDetails);
     layout->addStretch();
     scroll->setWidget(content);
@@ -841,7 +855,7 @@ void MainWindow::cacheMonitorState()
 void MainWindow::activateMonitorSession(QWidget *tabPage, const ServerProfile &profile, SshSession *session)
 {
     if (profile.id.isEmpty() || !session || !tabPage) return;
-    if (profile.connectionMode == ConnectionMode::Local && m_monitorPage != tabPage) setMonitorVisible(true);
+    if (m_monitorPage != tabPage) setMonitorVisible(true);
     if(m_monitorPage==tabPage && m_session==session){
         m_currentServer=profile;
         m_serverMeta->setText(profile.host);

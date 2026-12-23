@@ -12,6 +12,8 @@ class QHideEvent;
 
 namespace noxshell::ui {
 
+class CircularMetricProgress;
+
 class MetricCard final : public QFrame {
     Q_OBJECT
 
@@ -19,6 +21,8 @@ public:
     explicit MetricCard(const QString &title, const QColor &accent, QWidget *parent = nullptr);
     ~MetricCard() override;
 
+    void setCircular(bool enabled);
+    void setCompact(bool compact);
     void setValue(const QString &value, const QString &detail, int progress);
     void setCoreValues(const QVector<double> &values);
 
@@ -36,10 +40,19 @@ private:
     void setCorePanelVisible(bool visible);
     void scheduleCorePanelHide();
     void updateDetailText();
+    void updateCircularLayout();
+    QLabel *m_title{};
     QLabel *m_value{};
     QLabel *m_detail{};
+    QLabel *m_circularTitle{};
+    QLabel *m_circularDetail{};
     QString m_detailText;
     QProgressBar *m_progress{};
+    CircularMetricProgress *m_circularProgress{};
+    QWidget *m_circularDetails{};
+    QWidget *m_summaryRow{};
+    bool m_circular{false};
+    bool m_compact{false};
     QFrame *m_corePanel{};
     QGridLayout *m_coreLayout{};
     QTimer *m_coreHideTimer{};
